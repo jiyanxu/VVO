@@ -1,9 +1,3 @@
----
-editor_options: 
-  markdown: 
-    wrap: 72
----
-
 # Diet-associated gut microbiome analysis
 
 **Author:** Jiyan Xu\
