@@ -1,74 +1,74 @@
+---
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
 # Diet-associated gut microbiome analysis
 
-**Author:** Jiyan Xu\
-**Date:** 2026-04-10
+**Author:** Jiyan Xu<br>
+**Date:** 2026-07-17
 
 ## Overview
 
 This project analyzes gut microbiome profiles from a healthy cohort in
-Freiburg across dietary patterns (omnivore, vegetarian, vegan), based on
+Freiburg across dietary patterns (omnivore, vegetarian, vegan), using
 16S rRNA gene sequencing. The study investigates how dietary patterns
-influence microbial composition, interaction networks, and host
-physiological parameters.
+influence microbial composition, microbial conditional association networks, 
+and host physiological parameters.
 
 ## Project structure
 
-```
+```         
 Project/
+├── README.md
 ├── scripts/     # analysis scripts
-├── R/           # reusable functions
-├── data/        # (no raw data stored here)
-├── results/     # figures and tables
-├── config/      # path configuration
-└── reports/     # final outputs
+├── data/input/  # input data for analyses
+├── data/tmp/    # intermediate data
+└── res/         # figures and tables
 ```
 
 ## Data
 
-Raw sequencing data:  xx at NCBI SRA under accession: PRJXXXX
-
-Processed data:  Available in `data/processed/` (included in this
-repository)
-
-Note: Raw data are not included in this repository due to size
-limitations.
+Raw sequencing data are available at the NCBI Sequence Read Archive (SRA) under accession PRJXXXX.
 
 ## Reproducibility
 
 ### Analysis overview
 
--   Nutrient dimension reduction(e.g., PCA)
--   Alpha and beta diversity analysis
--   Microbial association networks (SPRING)
--   Mediation analysis between dietary pattern and blood biomarkers
+-   Clinical demographic and biomarker data overview
+-   Nutrient dimension reduction
+-   Alpha and beta diversity analyses of gut microbiome
+-   Mediation analysis between dietary pattern, gut microbiome and blood biomarkers
+-   Microbial conditional association networks
 
 ### Requirements
 
--   R (\>= 4.4)
--   Packages: tidyverse, phyloseq, vegan, igraph, ggraph
+-   R (version 4.4.3)
 
-### Run analysis
+The analysis was performed in R and requires the following packages:
 
-Scripts should be executed in the following order:
+-   **Data manipulation:** tidyverse
+-   **Data visualization:** ggplot2, scales，ggrepel, ggbeeswarm, ggpubr, ggalluvial, svglite 
+-   **Microbiome analysis:** phyloseq, vegan
+-   **Dimension reduction and clustering:** factoextra, dendextend, ggdendro
+-   **Statistical analysis:** broom, car, mediation
+-   **Network analysis:** igraph, tidygraph, ggraph, huge, glasso, pulsar, SPRING
 
-1.  scripts/01_import_data.R\
-2.  scripts/02_clean_metadata.R\
-3.  scripts/03_analysis/\
-4.  scripts/04_visualization/
 
-## Results
+## Contact
 
--   Figures: `results/figures/`
--   Tables: `results/tables/`
+Jiyan Xu<br>
+PhD Student<br>
+Max Delbrück Center for Molecular Medicine (MDC)<br>
+Charité – Universitätsmedizin Berlin
 
-## Author
-
-Jiyan Xu\
-PhD student, Charité – Universitätsmedizin Berlin\
-[jiyan.xu\@charite.de](mailto:jiyan.xu@charite.de){.email}
+Email: jiyan.xu [at] mdc-berlin.de
 
 ## Citation
 
 If you use this code, please cite:
 
-Xu et al., xxxx, 2026 (in preparation)
+Xu et al., A nutrient-derived dietary gradient links gut microbiome
+composition, network structure, and host physiology, 2026 (in
+preparation)
