@@ -1,13 +1,7 @@
----
-editor_options: 
-  markdown: 
-    wrap: 72
----
-
 # Diet-associated gut microbiome analysis
 
 **Author:** Jiyan Xu<br>
-**Date:** 2026-07-17
+**Date:** 2026-07-24
 
 ## Overview
 
@@ -30,7 +24,7 @@ Project/
 
 ## Data
 
-Raw sequencing data are available at the NCBI Sequence Read Archive (SRA) under accession PRJXXXX.
+Raw sequencing data are available at the NCBI Sequence Read Archive (SRA) under accession PRJNA1499606.
 
 ## Reproducibility
 
