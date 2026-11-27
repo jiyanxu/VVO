@@ -1,24 +1,5 @@
-# 05_network.R
-
-# Title:        Network inference and comparison
-# Description:  metadata-adjusted Gaussian graphical model framework, 
-#               with the sparsity parameter λ selected by StARS-based stability selection,
-#               topology and stability of edges based on subsampling
-# Author:       Jiyan Xu
-# Date:         2026-06-04
-# Project:      VVO
-# Input:      
-#   - data/input/gen_abund.rds
-#   - data/tmp/metadata_reps_pca.rds
-# Output:  
-#   - data/tmp/stars_all.rds
-#   - res/fig/p_stars.svg
-#   - res/fig/topology.svg
-#   - res/fig/p_rewire_linear_th005.svg
-#   - res/fig/p_eigen_th005.svg
-#   - res/fig/p_prev.svg
-#   - res/fig/p_abund.svg
-
+# VVO/scripts/05_network.R
+# 2026.10.29
 
 # 0. Setup -----------
 # Clean environment
@@ -34,22 +15,24 @@ library(ggplot2)
 library(igraph)
 library(tidygraph)
 library(ggraph)
+library(SPRING)
 library(huge)
 library(glasso)
 library(pulsar)
-library(SPRING)
 
 # (Optional) check package versions for reproducibility
 sessionInfo()
 
+
 # 1. Define paths, parameters ----------
 
 # Define paths
-data_dir <- "data"
+data_dir <- "data_git"
 data_tmp_dir <- file.path(data_dir, "tmp")
-output_dir <- "res"
+output_dir <- "revision_res"
 fig_dir <- file.path(output_dir, "fig")
 table_dir <- file.path(output_dir, "table")
+scripts_dir <- "revision_scripts"
 
 # Create directories if not exist
 dir.create(data_tmp_dir, showWarnings = FALSE, recursive = TRUE)
@@ -57,1973 +40,3069 @@ dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
 dir.create(fig_dir, showWarnings = FALSE, recursive = TRUE)
 dir.create(table_dir, showWarnings = FALSE, recursive = TRUE)
 
-# Define parameters
-set.seed(10010)
-
-## functions
-
-## Function 1-------------
-
-prepare_network_matrix <- function(genus_data, metadata = NULL){
-  library(dplyr)
-  genus_mclr <- mclr(genus_data)
-  if(!is.null(metadata)){metadata <- metadata %>% mutate(across(everything(), as.numeric))
-  X <- cbind(genus_mclr, metadata)
-  } else {
-    X <- genus_mclr
-  }
-  X <- as.matrix(X)
-  storage.mode(X) <- "numeric"
-  
-  keep_var <- apply(X, 2, sd, na.rm = TRUE) > 0
-  X <- X[, keep_var, drop = FALSE]
-  
-  return(X)
-}
-
-## end--------------------
-
-## Function 2----------------------
-# from Maya
-pulsar_mod <- function(data, fun = huge::huge, fargs = list(), criterion = c("stars"),
-                       thresh = 0.1, subsample.ratio = NULL, rep.num = 20,seed = NULL,
-                       lb.stars = FALSE, ub.stars = FALSE, ncores = 1, refit = TRUE){
-  library(pulsar)
-  library(huge)
-  
-  gcinfo(FALSE)
-  
-  n <- nrow(data)
-  p <- ncol(data)
-  
-  pulsar:::.lamcheck(fargs$lambda)
-  
-  nlams <- length(fargs$lambda)
-  
-  knowncrits <- c("stars", "diss", "estrada", "gcd", "nc", "sufficiency")
-  pulsar:::.critcheck0(criterion, knowncrits)
-  
-  subsample.ratio <- pulsar:::.ratcheck(subsample.ratio, n)
-  
-  if(!is.null(seed)) set.seed(seed)
-  
-  ind.sample <- replicate(
-    rep.num,
-    sample(
-      c(1L:n),
-      floor(n * subsample.ratio),
-      replace = FALSE
-    ),
-    simplify = FALSE
-  )
-  
-  if(refit){
-    tmp <- 1L:n
-    attr(tmp, "full") <- TRUE
-    ind.sample <- c(list(tmp), ind.sample)
-  }
-  
-  if(!is.null(seed)) set.seed(NULL)
-  
-  estFun <- function(ind.sample, fargs){
-    tmp <- do.call(
-      fun,
-      c(fargs, list(data = data[ind.sample, , drop = FALSE]))
-    )
-    
-    if(!("path" %in% names(tmp))){
-      stop("Error: expected data structure with 'path' member")
-    }
-    
-    if(isTRUE(attr(ind.sample, "full"))){
-      return(tmp)
-    } else {
-      return(tmp$path)
-    }
-  }
-  
-  if(lb.stars){
-    if(!("stars" %in% criterion)){
-      stop("Lower/Upper bound method must be used with StARS")
-    }
-    minN <- 2L + refit
-  } else {
-    minN <- rep.num + refit
-  }
-  
-  isamp <- ind.sample[1L:minN]
-  
-  premerge <- pulsar:::.try_mclapply(
-    isamp,
-    estFun,
-    fargs = fargs,
-    mc.cores = ncores,
-    mc.preschedule = FALSE,
-    pass.errors = !lb.stars
-  )
-  
-  errors <- attr(premerge, "errors")
-  
-  rep.num <- rep.num - ifelse(
-    refit,
-    sum(errors[-1]),
-    sum(errors)
-  )
-  
-  if(refit){
-    fullmodel <- premerge[[1]]
-    premerge <- premerge[-1]
-    minN <- minN - 1
-  } else {
-    fullmodel <- NULL
-  }
-  
-  if(lb.stars){
-    
-    lb.premerge <- premerge
-    
-    lb.premerge.reord <- lapply(
-      1L:nlams,
-      function(i){
-        lapply(
-          1L:minN,
-          function(j){
-            lb.premerge[[j]][[i]]
-          }
-        )
-      }
-    )
-    
-    lb.est <- pulsar:::stars.stability(
-      lb.premerge.reord,
-      thresh,
-      minN,
-      p
-    )
-    
-    if(lb.est$opt.index == 1){
-      warning("Accurate lower bound could not be determined with the first 2 subsamples")
-    }
-    
-    if(ub.stars){
-      pmean <- sapply(
-        lb.est$merge,
-        function(x){
-          sum(x) / (p * (p - 1))
-        }
-      )
-      
-      ub.summary <- cummax(4 * pmean * (1 - pmean))
-      tmpub <- pulsar:::.starsind(ub.summary, thresh, 1)
-      
-      if(any(ub.summary == 0)){
-        ub.index <- max(tmpub, max(which(ub.summary == 0)) + 1)
-      } else {
-        ub.index <- max(tmpub, 1)
-      }
-      
-    } else {
-      ub.index <- 1
-    }
-    
-    fargs$lambda <- fargs$lambda[ub.index:lb.est$opt.index]
-    nlams <- length(fargs$lambda)
-    
-    lb.premerge <- lapply(
-      lb.premerge,
-      function(ppm){
-        ppm[ub.index:lb.est$opt.index]
-      }
-    )
-    
-    isamp <- ind.sample[-(1L:(minN + refit))]
-    
-    tmp <- pulsar:::.try_mclapply(
-      isamp,
-      estFun,
-      fargs = fargs,
-      mc.cores = ncores,
-      mc.preschedule = FALSE
-    )
-    
-    rep.num <- rep.num - sum(attr(tmp, "errors"))
-    
-    premerge <- c(lb.premerge, tmp)
-  }
-  
-  premerge.reord <- pulsar:::.tlist(
-    premerge,
-    nlams,
-    rep.num
-  )
-  
-  rm(premerge)
-  gc()
-  
-  est <- list()
-  
-  for(i in seq_along(criterion)){
-    
-    crit <- criterion[i]
-    
-    if(crit == "stars"){
-      
-      est$stars <- pulsar:::stars.stability(
-        premerge.reord,
-        thresh,
-        rep.num,
-        p
-      )
-      
-    } else if(crit == "diss"){
-      
-      est$diss <- pulsar:::diss.stability(
-        premerge.reord,
-        thresh,
-        rep.num,
-        p,
-        nlams
-      )
-      
-    } else if(crit == "estrada"){
-      
-      if(!("stars" %in% criterion)){
-        warning("Need StARS for computing Estrada classes... not run")
-      } else {
-        est$estrada <- pulsar:::estrada.stability(
-          est$stars$merge,
-          thresh,
-          rep.num,
-          p,
-          nlams
-        )
-      }
-      
-    } else if(crit == "sufficiency"){
-      
-      if(!("stars" %in% criterion)){
-        warning("Need StARS for computing sufficiency... not run")
-      } else {
-        est$sufficiency <- pulsar:::sufficiency(
-          est$stars$merge,
-          rep.num,
-          p,
-          nlams
-        )
-      }
-      
-    } else if(crit == "gcd"){
-      
-      est$gcd <- pulsar:::gcd.stability(
-        premerge.reord,
-        thresh,
-        rep.num,
-        p,
-        nlams
-      )
-      
-    } else if(crit == "nc"){
-      
-      est$nc <- pulsar:::nc.stability(
-        premerge.reord,
-        thresh,
-        rep.num,
-        p,
-        nlams
-      )
-    }
-  }
-  
-  if(lb.stars){
-    
-    find <- seq_along(lb.est$summary)
-    pind <- ub.index:lb.est$opt.index
-    pinv <- setdiff(find, pind)
-    
-    tmpsumm <- vector("numeric", length(lb.est$summary))
-    tmpsumm[pinv] <- lb.est$summary[pinv]
-    tmpsumm[pind] <- est$stars$summary
-    est$stars$summary <- tmpsumm
-    
-    tmpmerg <- vector("list", length(lb.est$summary))
-    tmpmerg[pinv] <- lb.est$merge[pinv]
-    tmpmerg[pind] <- est$stars$merge
-    est$stars$merge <- tmpmerg
-    
-    est$stars$lb.index <- lb.est$opt.index
-    est$stars$ub.index <- ub.index
-    est$stars$opt.index <- est$stars$opt.index + ub.index - 1L
-  }
-  
-  if("stars" %in% criterion){
-    
-    if(est$stars$opt.index == 1){
-      
-      direction <- if(any(est$stars$summary >= 0.1)){
-        "larger"
-      } else {
-        "smaller"
-      }
-      
-      warning(
-        paste(
-          "Optimal lambda may be",
-          direction,
-          "than the supplied values"
-        )
-      )
-    }
-  }
-  
-  est$call <- match.call()
-  est$envir <- parent.frame()
-  est$est <- fullmodel
-  est$subsamples <- list(
-    ind.sample = ind.sample,
-    used_samples = isamp
-  )
-  
-  structure(est, class = "pulsar")
-}
-
-## end--------------------------------
-
-## Function 3-------------------------
-select_lambda_stars <- function(X,lambda.min.ratio = 0.05, nlambda = 30, rep.num = 50,
-                                subsample.ratio = 0.8, thresh = 0.1,  seed = 10010,
-                                ncores = 1, edge_cutoff = 0){
-  
-  library(huge)
-  library(glasso)
-  library(pulsar)
-  
-  ## estimator used by pulsar/StARS
-  glasso_skeptic_path_local <- function(data, lambda, edge_cutoff = 0, verbose = FALSE){
-    # precision matrix -> partial correlation matrix
-    precision_to_pcor <- function(precision_mat){
-      d <- sqrt(diag(precision_mat))
-      pcor <- -precision_mat / outer(d, d)
-      diag(pcor) <- 0
-      pcor
-    }
-    
-    S <- huge::huge.npn(data, npn.func = "skeptic", verbose = FALSE)
-    S <- as.matrix(S)
-    diag(S) <- 1
-    path <- vector("list", length(lambda))
-    
-    for(k in seq_along(lambda)){
-      fit <- glasso::glasso(s = S,  rho = lambda[k] )
-      pcor <- precision_to_pcor(fit$wi)
-      adj <- matrix(0,nrow = ncol(data),ncol = ncol(data))
-      
-      adj[pcor > edge_cutoff] <- 1
-      diag(adj) <- 0
-      
-      rownames(adj) <- colnames(data)
-      colnames(adj) <- colnames(data)
-      
-      path[[k]] <- adj
-    }
-    
-    list(path = path,
-      lambda = lambda )
-  }
-  
-  p <- ncol(X)
-  
-  S0 <- huge::huge.npn(X, npn.func = "skeptic", verbose = FALSE )
-  
-  S0 <- as.matrix(S0)
-  diag(S0) <- 1
-  
-  lambda.max <- max(abs(S0 - diag(p)), na.rm = TRUE)
-  lambda.min <- lambda.min.ratio * lambda.max
-  
-  lambdaseq <- exp(seq(log(lambda.max),log(lambda.min),length.out = nlambda) )
-  
-  out_stars <- pulsar_mod(data = X, fun = glasso_skeptic_path_local,
-    fargs = list(lambda = lambdaseq, edge_cutoff = edge_cutoff, verbose = FALSE),
-    criterion = "stars", thresh = thresh, subsample.ratio = subsample.ratio,
-    rep.num = rep.num, seed = seed, ncores = ncores,refit = TRUE)
-  
-  lambda_stars <- lambdaseq[out_stars$stars$opt.index]
-  subsample_indices <- out_stars$subsamples[[1]]
-  
-  return(
-    list(
-      lambda = lambda_stars,
-      lambdaseq = lambdaseq,
-      stars = out_stars,
-      stars_summary = out_stars$stars$summary,
-      opt.index = out_stars$stars$opt.index,
-      subsample_indices = subsample_indices,
-      parameters = list(
-        lambda.min.ratio = lambda.min.ratio,
-        nlambda = nlambda,
-        rep.num = rep.num,
-        subsample.ratio = subsample.ratio,
-        thresh = thresh,
-        seed = seed,
-        edge_cutoff = edge_cutoff
-      )
-    )
-  )
-}
-
-## end--------------------------------
-
-## Function 4-------------------------------
-
-run_network <- function(genus_data, metadata = NULL,
-                        lambda, edge_cutoff = 0,
-                        n_subsamples = 50, subsample_ratio = 0.8,
-                        seed = 10010){
-  
-  library(dplyr)
-  library(tibble)
-  library(igraph)
-  library(glasso)
-  library(huge)
-  
-  if(missing(lambda) || is.null(lambda)){
-    stop("lambda must be provided. Use select_lambda_stars() first, then pass the selected lambda here.")
-  }
-  
-  set.seed(seed)
-  
-  ## helper: precision matrix -> partial correlation matrix
-  precision_to_pcor <- function(precision_mat){
-    d <- sqrt(diag(precision_mat))
-    pcor <- -precision_mat / outer(d, d)
-    diag(pcor) <- 0
-    pcor
-  }
-  
-  ## helper: partial correlation matrix -> weighted graph
-  pcor_to_graph <- function(pcor_mat, positive_only = TRUE, edge_cutoff = 0){
-    
-    adj <- pcor_mat
-    diag(adj) <- 0
-    
-    if(positive_only){
-      adj[adj <= edge_cutoff] <- 0
-    } else {
-      adj[abs(adj) <= edge_cutoff] <- 0
-    }
-    
-    graph_from_adjacency_matrix(
-      adj,
-      mode = "undirected",
-      weighted = TRUE,
-      diag = FALSE
-    )
-  }
-  
-  cat("========== NETWORK ANALYSIS: FIXED StARS LAMBDA ==========\n")
-  cat("Using fixed lambda:", lambda, "\n")
-  cat("Edge definition: positive partial correlation\n")
-  
-  ## prepare data matrix
-  genus_filt <- genus_data
-  cat(ncol(genus_filt), "taxa retained\n")
-  
-  cat("Applying mclr transformation...\n")
-  genus_mclr <- mclr(genus_filt)
-  
-  if(!is.null(metadata)){
-    metadata <- metadata %>%
-      mutate(across(everything(), as.numeric))
-    
-    X <- cbind(genus_mclr, metadata)
-  } else {
-    X <- genus_mclr
-  }
-  
-  X <- as.matrix(X)
-  storage.mode(X) <- "numeric"
-  
-  keep_var <- apply(X, 2, sd, na.rm = TRUE) > 0
-  X <- X[, keep_var, drop = FALSE]
-  
-  cat(nrow(X), "samples\n")
-  cat(ncol(X), "variables\n")
-  
-  ## final full-data network
-  cat("Estimating nonparanormal skeptic correlation matrix on full data...\n")
-  
-  S_final <- huge::huge.npn(X, npn.func = "skeptic", verbose = FALSE)
-  
-  S_final <- as.matrix(S_final)
-  diag(S_final) <- 1
-  rownames(S_final) <- colnames(X)
-  colnames(S_final) <- colnames(X)
-  
-  cat("Running graphical lasso on full data...\n")
-  
-  glasso_final <- glasso::glasso(s = S_final, rho = lambda)
-  
-  precision_final <- glasso_final$wi
-  rownames(precision_final) <- colnames(X)
-  colnames(precision_final) <- colnames(X)
-  
-  pcor_final <- precision_to_pcor(precision_final)
-  rownames(pcor_final) <- colnames(X)
-  colnames(pcor_final) <- colnames(X)
-  
-  g_final <- pcor_to_graph(pcor_final,positive_only = TRUE,edge_cutoff = edge_cutoff)
-  
-  cat("Final positive partial-correlation network:\n")
-  cat("Edges:", ecount(g_final), "\n")
-  cat("Mean degree:", round(mean(degree(g_final)), 2), "\n")
-  cat("Largest component:", ifelse(ecount(g_final) > 0, max(components(g_final)$csize), 0), "\n")
-  
-  ## repeated subsampling
-  cat("Running repeated subsampling...\n")
-  
-  sample_ids <- rownames(X)
-  
-  graph_list <- vector("list", n_subsamples)
-  subsample_ids_list <- vector("list", n_subsamples)
-  
-  for(i in seq_len(n_subsamples)){
-    cat("Subsample:", i, "\n")
-    subsamp_ids <- sample(
-      sample_ids,
-      size = floor(length(sample_ids) * subsample_ratio),
-      replace = FALSE
-    )
-    
-    subsample_ids_list[[i]] <- subsamp_ids
-    
-    X_sub <- X[subsamp_ids, , drop = FALSE]
-    
-    S_sub <- huge::huge.npn(X_sub,npn.func = "skeptic", verbose = FALSE)
-    
-    S_sub <- as.matrix(S_sub)
-    diag(S_sub) <- 1
-    rownames(S_sub) <- colnames(X)
-    colnames(S_sub) <- colnames(X)
-    
-    glasso_sub <- glasso::glasso(s = S_sub, rho = lambda)
-    
-    precision_sub <- glasso_sub$wi
-    
-    pcor_sub <- precision_to_pcor(precision_sub)
-    rownames(pcor_sub) <- colnames(X)
-    colnames(pcor_sub) <- colnames(X)
-    
-    g_sub <- pcor_to_graph(pcor_sub,positive_only = TRUE, edge_cutoff = edge_cutoff)
-    
-    graph_list[[i]] <- g_sub
-  }
-  
-  cat("Analysis complete.\n")
-  
-  return(
-    list(
-      graph_final = g_final,
-      graph_subsamples = graph_list,
-      subsample_ids = subsample_ids_list,
-      
-      partial_cor_final = pcor_final,
-      precision_final = precision_final,
-      correlation_final = S_final,
-      
-      lambda = lambda,
-      
-      taxa_kept = colnames(genus_filt),
-      variables_kept = colnames(X),
-      
-      X = X,
-      
-      parameters = list(
-        lambda = lambda,
-        edge_cutoff = edge_cutoff,
-        n_subsamples = n_subsamples,
-        subsample_ratio = subsample_ratio,
-        seed = seed,
-        edge_definition = "positive partial correlation from graphical lasso",
-        npn_func = "skeptic",
-        lambda_selection = "StARS / fixed lambda"
-      )
-    )
-  )
-}
+source(file.path(scripts_dir,"network_functions.R"))
 
 
-## end ---------------
+
+# 2. Load data ------------
+metadata <- readRDS(file.path(data_dir, "raw/metadata_update.rds"))
+
+NIG_data <- readRDS("data_git/tmp_supp_all/NIG_data.rds")
+NIG_food_dens <- NIG_data$food_dens
+
+microbiome_count_data <- readRDS("data_git/tmp/microbiome_count_data.rds")
+genus_rarefied <-  microbiome_count_data$genus$rarefied
+
+str(NIG_food_dens)
+names(NIG_food_dens)
+
+nig_scores <- NIG_food_dens$scores %>%
+  dplyr::select(sample_id,NIG1, NIG2)
 
 
-## Function 5.-----------
-network_characterization_microbe <- function(fit){
-  
-  library(dplyr)
-  library(tibble)
-  library(igraph)
-  
-  cat("========== MICROBE-ONLY NETWORK CHARACTERIZATION ==========\n")
-  
-  microbe_nodes <- intersect(fit$taxa_kept, V(fit$graph_final)$name)
-  
-  cat(length(microbe_nodes), "microbial nodes retained in graph\n")
-  
-  ## helpers
-  extract_microbe_graph <- function(g, microbe_nodes){
-    induced_subgraph(
-      g,
-      vids = V(g)[name %in% microbe_nodes]
-    )
-  }
-  
-  safe_modularity <- function(g){
-    if(ecount(g) == 0){
-      return(NA_real_)
-    }
-    
-    modularity(
-      cluster_louvain(
-        g,
-        weights = E(g)$weight
-      )
-    )
-  }
-  
-  safe_lcc <- function(g){
-    comp <- components(g)
-    
-    if(length(comp$csize) == 0){
-      return(0)
-    }
-    
-    max(comp$csize)
-  }
-  
-  standardize_edge_df <- function(edge_df){
-    if(nrow(edge_df) == 0){
-      return(
-        tibble(
-          from = character(),
-          to = character(),
-          weight = numeric()
-        )
-      )
-    }
-    
-    edge_df %>%
-      mutate(
-        node1 = pmin(from, to),
-        node2 = pmax(from, to)
-      ) %>%
-      dplyr::select(-from, -to) %>%
-      rename(
-        from = node1,
-        to = node2
-      ) %>%
-      relocate(from, to)
-  }
-  
-  ## microbe-only final network
-  g_final_microbe <- extract_microbe_graph(
-    fit$graph_final,
-    microbe_nodes
-  )
-  
-  topology_summary <- tibble(
-    n_nodes = vcount(g_final_microbe),
-    n_edges = ecount(g_final_microbe),
-    mean_degree = mean(degree(g_final_microbe)),
-    density = edge_density(g_final_microbe),
-    modularity = safe_modularity(g_final_microbe),
-    lcc_size = safe_lcc(g_final_microbe)
-  )
-  
-  ## microbe-only subsample graphs
-  graph_microbe_subsamples <- lapply(
-    fit$graph_subsamples,
-    extract_microbe_graph,
-    microbe_nodes = microbe_nodes
-  )
-  
-  n_subsamples <- length(graph_microbe_subsamples)
-  
-  centrality_list <- vector("list", n_subsamples)
-  edge_list <- vector("list", n_subsamples)
-  topology_subsample_list <- vector("list", n_subsamples)
-  
-  for(i in seq_len(n_subsamples)){
-    
-    g_sub <- graph_microbe_subsamples[[i]]
-    
-    ## topology
-    topology_subsample_list[[i]] <- tibble(
-      subsample = i,
-      n_nodes = vcount(g_sub),
-      n_edges = ecount(g_sub),
-      mean_degree = mean(degree(g_sub)),
-      density = edge_density(g_sub),
-      modularity = safe_modularity(g_sub),
-      lcc_size = safe_lcc(g_sub)
-    )
-    
-    ## centrality
-    eigen_tmp <- eigen_centrality(
-      g_sub,
-      weights = E(g_sub)$weight
-    )$vector
-    
-    cent_df <- tibble(
-      node = V(g_sub)$name,
-      degree = degree(g_sub),
-      
-      betweenness = betweenness(
-        g_sub,
-        weights = NA,
-        normalized = FALSE
-      ),
-      
-      closeness = suppressWarnings(
-        closeness(
-          g_sub,
-          weights = NA,
-          normalized = FALSE
-        )
-      ),
-      
-      eigenvector = eigen_tmp,
-      subsample = i
-    )
-    
-    centrality_list[[i]] <- cent_df
-    
-    ## edge table
-    edge_df <- as_data_frame(
-      g_sub,
-      what = "edges"
-    ) %>%
-      standardize_edge_df() %>%
-      mutate(subsample = i)
-    
-    edge_list[[i]] <- edge_df
-  }
-  
-  ## combine topology
-  topology_subsample <- bind_rows(topology_subsample_list)
-  
-  ## combine centrality
-  centrality_all <- bind_rows(centrality_list)
-  
-  centrality_summary <- centrality_all %>%
-    group_by(node) %>%
-    summarise(
-      mean_degree = mean(degree, na.rm = TRUE),
-      sd_degree = sd(degree, na.rm = TRUE),
-      
-      mean_betweenness = mean(betweenness, na.rm = TRUE),
-      sd_betweenness = sd(betweenness, na.rm = TRUE),
-      
-      mean_closeness = mean(closeness, na.rm = TRUE),
-      sd_closeness = sd(closeness, na.rm = TRUE),
-      
-      mean_eigenvector = mean(eigenvector, na.rm = TRUE),
-      sd_eigenvector = sd(eigenvector, na.rm = TRUE),
-      
-      presence_frequency = mean(degree > 0, na.rm = TRUE),
-      
-      .groups = "drop"
-    ) %>%
-    arrange(desc(mean_eigenvector))
-  
-  ## microbe-microbe edge stability
-  edge_all <- bind_rows(edge_list)
-  
-  edge_stability <- edge_all %>%
-    group_by(from, to) %>%
-    summarise(
-      freq = n(),
-      stability = freq / n_subsamples,
-      mean_weight = mean(weight, na.rm = TRUE),
-      sd_weight = sd(weight, na.rm = TRUE),
-      .groups = "drop"
-    ) %>%
-    arrange(
-      desc(stability),
-      desc(mean_weight)
-    )
-  ## stable keystone-like microbial taxa
-  stable_keystone <- centrality_summary %>%
-    filter(
-      mean_eigenvector >= quantile(
-        mean_eigenvector,
-        0.90,
-        na.rm = TRUE
-      ),
-      presence_frequency >= 0.75
-    )
-  
-  cat("Microbe-only characterization complete.\n")
-  
-  return(
-    list(
-      graph_microbe_final = g_final_microbe,
-      graph_microbe_subsamples = graph_microbe_subsamples,
-      
-      topology_summary = topology_summary,
-      topology_subsample = topology_subsample,
-      
-      centrality_all = centrality_all,
-      centrality_summary = centrality_summary,
-      
-      edge_all = edge_all,
-      edge_stability = edge_stability,
-      
-      stable_keystone = stable_keystone,
-      
-      microbe_nodes = microbe_nodes,
-      parameters = list(
-        characterization = "microbe-only induced subgraph from metadata-adjusted full network",
-        n_subsamples = n_subsamples,
-        lambda = fit$lambda,
-        edge_cutoff = fit$parameters$edge_cutoff
-      )
-    )
-  )
-}
+## pre filtering 
+prev_min <- 0.10
+mean_min <- 1e-4
 
-## end ---------------------------
+genus_rel <- genus_rarefied / rowSums(genus_rarefied)
 
-# 2. Load data ----------
-## 01. genus data
-gen_abund <- readRDS(file.path(data_dir,"input/gen_abund.rds"))
-str(gen_abund)
+genus_filter <- tibble(
+  genus = colnames(genus_rarefied),
+  prevalence = colMeans(genus_rarefied > 0),
+  mean_abund = colMeans(genus_rel)) %>%
+  filter(prevalence >= prev_min,mean_abund >= mean_min)
+
+nrow(genus_filter)
 
 
-colSums(gen_abund)
-rowSums(gen_abund)
+network_genera <- genus_filter$genus
+
+## genus abundance table after filtering 
+gen_network <- genus_rarefied[  ,  network_genera,  drop = FALSE]
+
+dim(gen_network)
 
 
-prev_min  <- 0.10
-mean_min  <- 1e-4
 
-gen_abund_rel <- gen_abund %>%
-  sweep(1, rowSums(.), "/")
+## Prepare metadata 
+nig_scores <- NIG_food_dens$scores %>%
+  dplyr::select(sample_id,NIG1,NIG2)
 
-gen_minst <- gen_abund_rel %>%
-  summarise(across( everything(),  list(prevalence = ~ mean(. > 0),  mean_abund = ~ mean(.)))) %>%
-  pivot_longer(everything(),names_to = c("genus", ".value"),names_pattern = "(.*)_(prevalence|mean_abund)") %>%
-  filter(prevalence >= prev_min, mean_abund >= mean_min)
-dim(gen_minst)
-# 108
-
-gen_minst_names <- gen_minst$genus
-# 108
-
-gen_at_minst <- gen_abund %>% dplyr::select(all_of(gen_minst_names))
-
-
-## 02. metadata
-metadata_reps_pca <- readRDS(file.path(data_tmp_dir, "metadata_reps_pca.rds"))
-
-str(metadata_reps_pca)
-
-meta_scale <- metadata_reps_pca %>%
+network_meta <- metadata %>%
   rownames_to_column("sample_id") %>%
-  dplyr::select(sample_id, Nutr_PC2, Female, Age_year, BMI) %>% 
-  mutate(Nutr_PC2_scaled = as.numeric(scale(Nutr_PC2)),
-         age_scaled = as.numeric(scale(Age_year)),
-         BMI_scaled = as.numeric(scale(BMI)),
-         sex_female = if_else(Female == "1", 1, 0)) %>% 
-  column_to_rownames("sample_id") %>% 
-  dplyr::select(Nutr_PC2_scaled,age_scaled,BMI_scaled,sex_female )
+  left_join(nig_scores,  by = "sample_id")
+
+stopifnot(nrow(network_meta) == 104,
+          !anyNA(network_meta$NIG1),
+          !anyNA(network_meta$NIG2))
+
+setequal(network_meta$sample_id,rownames(gen_network))
+# TRUE
+
+network_meta <- network_meta %>%
+  slice(match(rownames(gen_network),  sample_id))
+
+identical(network_meta$sample_id, rownames(gen_network))
 
 
-## 03. grouping
-meta_group <- metadata_reps_pca %>%
-  mutate(Nutr_PC2_grp = if_else(Nutr_PC2 >= median(Nutr_PC2), "high",  "low") ) %>% 
-  dplyr::select(Nutr_PC2_grp, everything())
+# Prepare adjustment covariates
+network_meta <- network_meta %>%
+  mutate(Diet = factor(Diet,  levels = c("omnivore","vegetarian", "vegan"))) %>%
+  mutate(
+    NIG1_scaled = as.numeric(scale(NIG1)),
+    energy_scaled = as.numeric(scale(dr1tkcal)),
+    age_scaled = as.numeric(scale(Age_year)),
+    BMI_scaled = as.numeric(scale(BMI)),
+    sex_female = if_else(Female == "1", 1, 0),
+    diet_vegetarian = if_else(Diet == "vegetarian", 1,  0),
+    diet_vegan = if_else(Diet == "vegan", 1,  0))
+# ref: ominivore
 
-id_high <- meta_group %>%
-  rownames_to_column("sample_id") %>% 
-  filter(Nutr_PC2_grp == "high") %>%
-  pull(sample_id)
+# the metadata df we will use
+covar_df <- network_meta %>%
+  dplyr::select(sample_id,  NIG1_scaled,energy_scaled,diet_vegetarian,diet_vegan,age_scaled,BMI_scaled, sex_female) %>%
+  column_to_rownames("sample_id")
 
-id_low <- meta_group %>%
-  rownames_to_column("sample_id") %>% 
-  filter(Nutr_PC2_grp == "low") %>%
-  pull(sample_id)
+names(covar_df) 
 
-gen_all <- gen_at_minst
-meta_all <- meta_scale
+identical(rownames(covar_df ), rownames(gen_network))
 
-gen_high <- gen_at_minst[id_high, ]
-meta_high <- meta_scale[id_high, ]
+anyNA(covar_df )
 
-gen_low <- gen_at_minst[id_low, ]
-meta_low <- meta_scale[id_low, ]
+summary(covar_df )
+
+# Define NIG2 grouping
+median_nig2 <- median(network_meta$NIG2)
+median_nig2
 
 
+network_meta <- network_meta %>%
+  mutate(group_median = if_else(NIG2 >= median_nig2, "high",  "low"))
 
-# 3. lambda selection ---------------
+table(network_meta$group_median)
 
-X_all <- prepare_network_matrix(genus_data = gen_all, metadata = meta_all)
+network_meta <- network_meta %>%
+  mutate(group_mean = if_else(NIG2 >= 0,"high","low"))
 
-exists("pulsar_mod")
+table(network_meta$group_mean)
 
-## make sure pulsar_mod has access to pulsar internal functions
+
+table(Median = network_meta$group_median,  Mean = network_meta$group_mean)
+
+table(network_meta$group_median,network_meta$Diet)
+
+prop.table(table(network_meta$group_median, network_meta$Diet), margin = 1)
+
+table(network_meta$group_mean,network_meta$Diet)
+
+make_split_data <- function(genus_data, meta_data, grouping_data, group_var) {
+  
+  group_vec <- grouping_data[[group_var]]
+  names(group_vec) <- grouping_data$sample_id
+  
+  id_high <- names(group_vec)[group_vec == "high"]
+  id_low  <- names(group_vec)[group_vec == "low"]
+  
+  list(high = list(genus = genus_data[id_high, , drop = FALSE], meta  = meta_data[id_high, , drop = FALSE]),
+       low = list(genus = genus_data[id_low, , drop = FALSE],meta  = meta_data[id_low, , drop = FALSE]))
+}
+## end ----
+
+network_split <- list()
+
+network_split$median <- make_split_data(
+  genus_data = gen_network,   meta_data =  covar_df,
+  grouping_data = network_meta,  group_var = "group_median")
+
+
+network_split$mean <- make_split_data(
+  genus_data = gen_network,  meta_data = covar_df,
+  grouping_data = network_meta,  group_var = "group_mean")
+
+
+#  Check split datasets 
+dim(network_split$median$high$genus)
+dim(network_split$median$low$genus)
+
+dim(network_split$mean$high$genus)
+dim(network_split$mean$low$genus)
+
+stopifnot(
+  nrow(network_split$median$high$genus) == 52,
+  nrow(network_split$median$low$genus) == 52,
+  nrow(network_split$mean$high$genus) == 44,
+  nrow(network_split$mean$low$genus) == 60,
+  
+  identical(rownames(network_split$median$high$genus),  rownames(network_split$median$high$meta)),
+  identical(rownames(network_split$median$low$genus),  rownames(network_split$median$low$meta)),
+  identical(rownames(network_split$mean$high$genus), rownames(network_split$mean$high$meta)),
+  identical(rownames(network_split$mean$low$genus), rownames(network_split$mean$low$meta)))
+
+# Check that all covariates retain variation within each subset
+apply(network_split$median$high$meta, 2, sd)
+apply(network_split$median$low$meta, 2, sd)
+
+apply(network_split$mean$high$meta, 2, sd)
+apply(network_split$mean$low$meta, 2, sd)
+
+
+# 3. Lambda selection ------------------------
+X_all <- prepare_network_matrix(
+  genus_data = gen_network,  
+  metadata = covar_df)
+
+dim(X_all)
+# expected: 104 x 115
+
+stopifnot(nrow(X_all) == 104, !anyNA(X_all))
+
+# Make sure pulsar_mod has access to pulsar internal functions
 environment(pulsar_mod) <- asNamespace("pulsar")
 
 
-## the test run
+
+## Test run
 tp0 <- proc.time()
 
-stars_all_test <- select_lambda_stars(
-  X = X_all,lambda.min.ratio = 0.05,  nlambda = 30,
- rep.num = 5,  subsample.ratio = 0.8,  thresh = 0.05,  seed = 10010,  ncores = 1,  edge_cutoff = 0)
+stars_test <- select_lambda_stars(
+  X = X_all,
+  lambda.min.ratio = 0.05,
+  nlambda = 30,
+  rep.num = 5,
+  subsample.ratio = 0.8,
+  thresh = 0.05,
+  seed = 10010,
+  ncores = 1,
+  edge_cutoff = 0,
+  edge_mode ="all")
 
 tp1 <- proc.time()
 tp1 - tp0
-# user  system elapsed 
-# 95.822   2.689  95.087 
-
-stars_all_test$lambda
-# [1] 0.2074165
-stars_all_test$opt.index
-# [1] 14
 
 
-## the formal run
+stars_test$lambda
+stars_test$opt.index
+stars_test$stars_summary[stars_test$opt.index]
+
+
+
+## Formal run
 tp0 <- proc.time()
 
 stars_all <- select_lambda_stars(
-  X = X_all,lambda.min.ratio = 0.05, nlambda = 30,
-  rep.num = 50, subsample.ratio = 0.8, thresh = 0.05, seed = 10010, ncores = 1, edge_cutoff = 0)
+  X = X_all,
+  lambda.min.ratio = 0.05,
+  nlambda = 30,
+  rep.num = 50,
+  subsample.ratio = 0.8,
+  thresh = 0.05,
+  seed = 10010,
+  ncores = 1,
+  edge_cutoff = 0,
+  edge_mode ="all")
 
 tp1 <- proc.time()
 tp1 - tp0
 # user  system elapsed 
-# 563.760  12.518 555.826
+# 502.869   3.063 503.166 
 
 stars_all$lambda
-# [1] 0.3476632
 stars_all$opt.index
-# [1] 9
-stars_all$stars_summary
-# stars_summary[9] = 0.0461269 < 0.05
+stars_all$stars_summary[stars_all$opt.index]
 
 
+lambda_all <- stars_all$lambda
+lambda_all
 
-saveRDS(stars_all, file.path(data_tmp_dir, "stars_all.rds"))
-stars_all <- readRDS(file.path(data_tmp_dir, "stars_all.rds"))
+saveRDS(stars_all, file.path(data_tmp_dir, "network_stars_all.rds"))
 
-stars_df <- tibble(lambda = stars_all$lambdaseq,
-                   index = seq_along(lambda),
-                   instability = stars_all$stars_summary) %>% 
+stars_all <- readRDS(file.path(data_tmp_dir, "network_stars_all.rds"))
+
+stars_all_df <- tibble(lambda = stars_all$lambdaseq,
+                   index = seq_along(stars_all$lambdaseq),
+                   instability = stars_all$stars_summary) %>%
   mutate(selected = index == stars_all$opt.index,
-    below_threshold = instability <= 0.05)
+         below_threshold = instability <= 0.05)
 
-stars_df
-
-p_stars <- ggplot(stars_df, aes(x = lambda, y = instability)) +
+p_stars_all <- ggplot(stars_all_df, aes(x = lambda, y = instability)) +
   geom_line(linewidth = 0.8) +
   geom_point(size = 2.2) +
   geom_hline(yintercept = 0.05, linetype = "dashed") +
   geom_vline(xintercept = stars_all$lambda, linetype = "dashed") +
   scale_x_reverse() +
   theme_classic(base_size = 14, base_family = "sans") +
-  labs(
-    x = expression(lambda),
-    y ="Instability",
-    # title = "StARS lambda selection"
-    title = NULL
+  labs(x = expression(lambda),  y = "Instability",  title = NULL)
+
+p_stars_all
+
+ggsave(file.path(fig_dir, "p_stars_all.png"), p_stars_all, width = 4, height = 4,  dpi = 300,  bg = "white")
+ggsave(file.path(fig_dir, "p_stars_all.svg"), p_stars_all, width = 4, height = 4)
+
+
+
+
+# 4. Median-split network fit------------------
+
+network_fit <- list()
+
+#  sensitivity: topology including negative edges
+network_fit$all$median$high <- run_network(
+  genus_data = network_split$median$high$genus,
+  metadata = network_split$median$high$meta,
+  lambda = stars_all$lambda,
+  edge_mode = "all",
+  edge_cutoff = 0,
+  n_subsamples = 50,
+  subsample_ratio = 0.8,
+  seed = 10010)
+
+network_fit$all$median$low <- run_network(
+  genus_data = network_split$median$low$genus,
+  metadata = network_split$median$low$meta,
+  lambda = stars_all$lambda,
+  edge_mode = "all",
+  edge_cutoff = 0,
+  n_subsamples = 50,
+  subsample_ratio = 0.8,
+  seed = 10010)
+
+saveRDS(network_fit, file.path(data_tmp_dir, "network_fit.rds"))
+
+network_fit <- readRDS(file.path(data_tmp_dir, "network_fit.rds"))
+
+
+# 5. Topology---------------
+
+## 5.1 --- Characterize all-edge median-split networks----
+
+network_char <- list()
+network_char$all <- list()
+network_char$all$median <- list()
+
+
+network_char$all$median$high <- network_characterization_microbe(network_fit$all$median$high)
+
+network_char$all$median$low <- network_characterization_microbe(network_fit$all$median$low)
+
+topology_all <- bind_rows(
+  high = network_char$all$median$high$topology_summary,
+  low = network_char$all$median$low$topology_summary,
+  .id = "group")
+
+topology_all
+
+## Observed high-NIG2 minus low-NIG2 differences
+topology_metrics <- c(
+  "n_edges",
+  "n_positive_edges",
+  "n_negative_edges",
+  "density",
+  "modularity_abs"
+)
+
+observed_delta <- topology_all %>%
+  select(group, all_of(topology_metrics)) %>%
+  tidyr::pivot_longer(cols = -group,names_to = "metric",values_to = "value") %>%
+  tidyr::pivot_wider(names_from = group,values_from = value) %>%
+  mutate(observed = high - low) %>%
+  select(metric, high, low, observed)
+
+observed_delta
+
+
+## 5.2 --- Validate lightweight topology function----
+
+topology_once_high <- network_topology_once(
+  genus_data = network_split$median$high$genus,
+  metadata = network_split$median$high$meta,
+  lambda = stars_all$lambda,
+  edge_cutoff = 0,
+  edge_mode = "all",
+  seed = 10010)
+
+topology_once_low <- network_topology_once(
+  genus_data = network_split$median$low$genus,
+  metadata = network_split$median$low$meta,
+  lambda = stars_all$lambda,
+  edge_cutoff = 0,
+  edge_mode = "all",
+  seed = 10010)
+
+topology_once_high
+topology_once_low
+
+topology_qc_vars <- c("n_nodes","n_edges","n_positive_edges", "n_negative_edges",
+  "mean_degree","density","modularity_abs", "modularity_unweighted","lcc_size",
+  "n_components", "total_abs_weight", "mean_abs_weight")
+
+all.equal(
+  topology_once_high %>% select(all_of(topology_qc_vars)),
+  network_char$all$median$high$topology_summary %>%
+    select(all_of(topology_qc_vars)),
+  tolerance = 1e-12)
+
+all.equal(
+  topology_once_low %>% select(all_of(topology_qc_vars)),
+  network_char$all$median$low$topology_summary %>%
+    select(all_of(topology_qc_vars)),
+  tolerance = 1e-12)
+
+
+## 5.3 --- Test random-split null----
+
+## function sanity check
+null_test <- run_random_split_null(
+  genus_data = gen_network,
+  metadata = covar_df,
+  lambda = stars_all$lambda,
+  n_iter = 10,
+  group_size = 52,
+  edge_cutoff = 0,
+  edge_mode = "all",
+  seed = 10010,
+  ncores = 1)
+
+null_test
+dim(null_test)
+
+summary(null_test$delta_edges)
+summary(null_test$delta_positive_edges)
+summary(null_test$delta_negative_edges)
+summary(null_test$delta_density)
+summary(null_test$delta_modularity_abs)
+
+
+## reproducibility check
+null_test_1core <- run_random_split_null(
+  genus_data = gen_network,
+  metadata = covar_df,
+  lambda = stars_all$lambda,
+  n_iter = 20,
+  group_size = 52,
+  edge_cutoff = 0,
+  edge_mode = "all",
+  seed = 10010,
+  ncores = 1)
+
+null_test_4core <- run_random_split_null(
+  genus_data = gen_network,
+  metadata = covar_df,
+  lambda = stars_all$lambda,
+  n_iter = 20,
+  group_size = 52,
+  edge_cutoff = 0,
+  edge_mode = "all",
+  seed = 10010,
+  ncores = 4)
+
+all.equal(null_test_1core, null_test_4core, check.attributes = FALSE)
+
+
+## 5.4 --- Formal random-split null --------
+
+parallel::detectCores()
+# 16
+
+## formal null distribution, multi-core
+tp0 <- proc.time()
+
+null_all <- run_random_split_null(
+  genus_data = gen_network,
+  metadata = covar_df,
+  lambda = stars_all$lambda,
+  n_iter = 1000,
+  group_size = 52,
+  edge_cutoff = 0,
+  edge_mode = "all",
+  seed = 10010,
+  ncores = 15)
+
+tp1 <- proc.time()
+tp1 - tp0
+
+saveRDS(null_all, file.path(data_tmp_dir,"network_null_median_all_1000.rds"))
+
+null_all <- readRDS(file.path(data_tmp_dir,"network_null_median_all_1000.rds"))
+dim(null_all)
+
+
+summary(null_all$delta_edges)
+summary(null_all$delta_positive_edges)
+summary(null_all$delta_negative_edges)
+summary(null_all$delta_density)
+summary(null_all$delta_modularity_abs)
+
+colSums(is.na(null_all))
+
+null_summary <- c(mean_delta_edges = mean(null_all$delta_edges,  na.rm = TRUE ),
+  median_delta_edges = median(null_all$delta_edges, na.rm = TRUE),
+  mean_delta_positive_edges = mean(null_all$delta_positive_edges, na.rm = TRUE),
+  median_delta_positive_edges = median(null_all$delta_positive_edges, na.rm = TRUE),
+  mean_delta_negative_edges = mean(null_all$delta_negative_edges, na.rm = TRUE),
+  median_delta_negative_edges = median(null_all$delta_negative_edges, na.rm = TRUE),
+  mean_delta_density = mean(null_all$delta_density, na.rm = TRUE),
+  median_delta_density = median(null_all$delta_density, na.rm = TRUE),
+  mean_delta_modularity_abs = mean(null_all$delta_modularity_abs, na.rm = TRUE),
+  median_delta_modularity_abs = median(null_all$delta_modularity_abs, na.rm = TRUE))
+
+null_summary
+
+null_all%>%
+  summarise(
+    edge_null_mean = mean(delta_edges, na.rm = TRUE),
+    edge_null_sd = sd(delta_edges, na.rm = TRUE),
+    density_null_mean = mean(delta_density, na.rm = TRUE),
+    density_null_sd = sd(delta_density, na.rm = TRUE),
+    modularity_null_mean = mean(delta_modularity, na.rm = TRUE),
+    modularity_null_sd = sd(delta_modularity, na.rm = TRUE)
   )
 
-p_stars
+## 5.5 --- Empirical p-values --------
+observed_delta <- tibble(
+  metric = c("n_edges", "n_positive_edges", "n_negative_edges", "density","modularity_abs"),
+  observed = c(
+    topology_once_high$n_edges - topology_once_low$n_edges,
+    topology_once_high$n_positive_edges - topology_once_low$n_positive_edges,
+    topology_once_high$n_negative_edges - topology_once_low$n_negative_edges,
+    topology_once_high$density - topology_once_low$density,
+    topology_once_high$modularity_abs - topology_once_low$modularity_abs))
 
+observed_delta
 
-ggsave(file.path(fig_dir, "p_stars.png"), p_stars, width = 4, height = 4,  dpi = 300,  bg = "white")
-ggsave(file.path(fig_dir, "p_stars.svg"), p_stars, width = 4, height = 4)
+empirical_p_two_sided <- function(null_values, observed) {
+  null_values <- null_values[is.finite(null_values)]
+  
+  (1 + sum(abs(null_values) >= abs(observed))) /
+    (length(null_values) + 1)
+}
+## end ----
 
-
-
-
-# 4. Run network -------------------
-
-idx_th005 <- max(which(stars_all$stars_summary <= 0.05))
-lambda_th005 <- stars_all$lambdaseq[idx_th005]
-
-idx_th005
-lambda_th005
-# [1] 0.3476632
-stars_all$stars_summary[idx_th005]
-# [1] 0.0461269
-
-
-res_all_th005 <- run_network(
-  genus_data = gen_all,
-  metadata = meta_all,
-  lambda = lambda_th005,
-  edge_cutoff = 0,
-  n_subsamples = 50,
-  subsample_ratio = 0.8,
-  seed = 10010
+null_variable_map <- c(
+  n_edges = "delta_edges",
+  n_positive_edges = "delta_positive_edges",
+  n_negative_edges = "delta_negative_edges",
+  density = "delta_density",
+  modularity_abs = "delta_modularity_abs"
 )
 
-res_high_th005 <- run_network(
-  genus_data = gen_high,
-  metadata = meta_high,
-  lambda = lambda_th005,
-  edge_cutoff = 0,
+empirical_p <- observed_delta %>%
+  mutate(null_variable = unname(null_variable_map[metric]),
+    p_empirical = mapply(function(null_var, obs) {
+        empirical_p_two_sided(null_all[[null_var]], obs)
+      },
+      null_variable, observed),
+    analysis_role = if_else(
+      metric %in% c("n_edges", "density", "modularity_abs"),
+      "topology", "edge-sign characterization"))
+
+empirical_p
+
+empirical_p_topology <- empirical_p %>%
+  filter(analysis_role == "topology")
+
+empirical_p_topology
+
+## SFig.: topology, Random-split null distributions ----------
+fig_c_null <- null_all %>%
+  select(delta_edges,  delta_modularity_abs) %>%
+  pivot_longer(cols = everything(), names_to = "metric", values_to = "null_delta") %>%
+  mutate(metric = recode(metric, delta_edges = "n_edges", delta_modularity_abs = "modularity_abs"),
+    panel = factor(metric, levels = c("n_edges", "modularity_abs"), labels = c("Edge count", "Modularity")))
+
+fig_c_obs <- empirical_p %>%
+  filter( metric %in% c("n_edges", "modularity_abs")) %>%
+  mutate(label = case_when(
+    metric == "n_edges" ~ paste0("Observed = ", sprintf("%.0f", observed),
+                                 "\nEmpirical p = ", sprintf("%.3f", p_empirical)),
+    metric == "modularity_abs" ~ paste0("Observed = ", sprintf("%.4f", observed),
+                                        "\nEmpirical p = ", sprintf("%.3f", p_empirical))),
+    panel = factor(metric,levels = c("n_edges", "modularity_abs"),
+                           labels = c("Edge count", "Modularity"))) 
+
+fig_c <- ggplot(fig_c_null, aes(x = null_delta)) +
+  geom_histogram(bins = 30, fill = "grey75",color = "white",  linewidth = 0.25) +
+  geom_vline(xintercept = 0,linetype = "dotted",linewidth = 0.5,color = "grey35") +
+  geom_vline(data = fig_c_obs, aes(xintercept = observed),
+    color = "#0072B2", linewidth = 0.9, inherit.aes = FALSE ) +
+  geom_text(data = fig_c_obs,  aes(x = Inf, y = Inf, label = label),
+    hjust = 1.08, vjust = 1, size = 3.5, inherit.aes = FALSE) +
+  facet_wrap( ~ panel,  scales = "free_x",  nrow = 1) +
+  scale_y_continuous( expand = expansion(mult = c(0, 0.25))) +
+  labs( x = "Difference between two subgroup networks",
+        y = "Number of random splits" ) +
+  theme_classic(base_size = 14, base_family = "sans") +
+  theme(strip.background = element_blank(),
+    strip.text = element_text(face = "bold", size = 12),
+    axis.title = element_text(size = 12),
+    axis.text = element_text(size = 10),
+    panel.spacing = unit(1, "lines"))
+
+fig_c
+
+## incl: pos + neg , supp
+ggsave(file.path(fig_dir, "p_network_topology.png"),  fig_c,  width = 6,  height = 4,  dpi = 300)
+ggsave(file.path(fig_dir, "p_network_topology.svg"),  fig_c,  width = 6,  height = 4)
+
+
+
+
+# 6. Edge rewiring numbers （lambda_all）-----------
+
+## 6.1 --- Signed-aware random-split rewiring null ----
+
+source(file.path(scripts_dir, "network_functions.R"))
+
+### Signed-aware edge stability -----
+
+# High-NIG2 subgroup
+edge_stability_high_signed <- network_edge_stability(
+  genus_data = network_split$median$high$genus,
+  metadata = network_split$median$high$meta,
+  lambda = stars_all$lambda,
   n_subsamples = 50,
   subsample_ratio = 0.8,
-  seed = 10010
-)
-
-res_low_th005 <- run_network(
-  genus_data = gen_low,
-  metadata = meta_low,
-  lambda = lambda_th005,
   edge_cutoff = 0,
+  edge_mode = "all",
+  seed = 10010)
+
+# Low-NIG2 subgroup
+edge_stability_low_signed <- network_edge_stability(
+  genus_data = network_split$median$low$genus,
+  metadata = network_split$median$low$meta,
+  lambda = stars_all$lambda,
   n_subsamples = 50,
   subsample_ratio = 0.8,
-  seed = 10010
+  edge_cutoff = 0,
+  edge_mode = "all",
+  seed = 10010)
+
+# Check parameters
+edge_stability_high_signed$parameters
+edge_stability_low_signed$parameters
+
+# Check edge selection frequencies
+summary(edge_stability_high_signed$stability$positive_stability)
+summary(edge_stability_low_signed$stability$positive_stability)
+
+summary(edge_stability_high_signed$stability$negative_stability)
+summary(edge_stability_low_signed$stability$negative_stability)
+
+summary(edge_stability_high_signed$stability$all_stability)
+summary(edge_stability_low_signed$stability$all_stability)
+
+saveRDS(edge_stability_high_signed, file.path(data_tmp_dir, "network_edge_stability_high_signed.rds"))
+saveRDS(edge_stability_low_signed, file.path(data_tmp_dir, "network_edge_stability_low_signed.rds"))
+
+edge_stability_high_signed <- readRDS(file.path(data_tmp_dir, "network_edge_stability_high_signed.rds"))
+edge_stability_low_signed <- readRDS(file.path(data_tmp_dir, "network_edge_stability_low_signed.rds"))
+
+
+## QC
+stopifnot(
+  isTRUE(all.equal(edge_stability_high_signed$parameters$lambda, stars_all$lambda)),
+  isTRUE(all.equal(edge_stability_low_signed$parameters$lambda, stars_all$lambda)),
+  edge_stability_high_signed$parameters$edge_mode == "all",
+  edge_stability_low_signed$parameters$edge_mode == "all",
+  nrow(edge_stability_high_signed$stability) == 5778,
+  nrow(edge_stability_low_signed$stability) == 5778
 )
 
-saveRDS(res_all_th005, file.path(data_tmp_dir, "res_all_th005.rds"))
-saveRDS(res_high_th005,file.path(data_tmp_dir, "res_high_th005.rds"))
-saveRDS(res_low_th005, file.path(data_tmp_dir, "res_low_th005.rds"))
+# Positive + negative stability should equal all-edge stability
+stopifnot(
+  isTRUE(all.equal(
+    edge_stability_high_signed$stability$positive_stability +
+      edge_stability_high_signed$stability$negative_stability,
+    edge_stability_high_signed$stability$all_stability
+  )),
+  isTRUE(all.equal(
+    edge_stability_low_signed$stability$positive_stability +
+      edge_stability_low_signed$stability$negative_stability,
+    edge_stability_low_signed$stability$all_stability
+  ))
+)
 
-res_all_th005 <- readRDS(file.path(data_tmp_dir, "res_all_th005.rds"))
-res_high_th005 <- readRDS(file.path(data_tmp_dir, "res_high_th005.rds"))
-res_low_th005 <- readRDS(file.path(data_tmp_dir, "res_low_th005.rds"))
 
-char_all_microbe_th005 <- network_characterization_microbe(res_all_th005)
-char_high_microbe_th005 <- network_characterization_microbe(res_high_th005)
-char_low_microbe_th005 <- network_characterization_microbe(res_low_th005)
+### Signed-aware edge comparison -----
+
+# QC: confirm identical edge universes
+high_edges <- edge_stability_high_signed$stability
+low_edges <- edge_stability_low_signed$stability
+
+stopifnot(
+  nrow(high_edges) == 5778,
+  nrow(low_edges) == 5778,
+  !anyDuplicated(high_edges$edge_id),
+  !anyDuplicated(low_edges$edge_id),
+  setequal(high_edges$edge_id, low_edges$edge_id)
+)
+
+# Compare positive, negative and all-edge stability between NIG2 subgroups
+edge_compare_signed <- high_edges %>%
+  select(edge_id, node1, node2,
+         positive_stability_high = positive_stability,
+         negative_stability_high = negative_stability,
+         all_stability_high = all_stability) %>%
+  inner_join(
+    low_edges %>%
+      select(edge_id,
+             positive_stability_low = positive_stability,
+             negative_stability_low = negative_stability,
+             all_stability_low = all_stability),
+    by = "edge_id"
+  ) %>%
+  mutate(
+    delta_positive_stability = positive_stability_high - positive_stability_low,
+    delta_negative_stability = negative_stability_high - negative_stability_low,
+    delta_all_stability = all_stability_high - all_stability_low,
+    
+    edge_class_signed = case_when(
+      positive_stability_high >= 0.90 & all_stability_low <= 0.10 ~ "high_positive_specific",
+      positive_stability_low >= 0.90 & all_stability_high <= 0.10 ~ "low_positive_specific",
+      negative_stability_high >= 0.90 & all_stability_low <= 0.10 ~ "high_negative_specific",
+      negative_stability_low >= 0.90 & all_stability_high <= 0.10 ~ "low_negative_specific",
+      
+      positive_stability_high >= 0.90 & negative_stability_low >= 0.90 ~ "positive_high_negative_low",
+      negative_stability_high >= 0.90 & positive_stability_low >= 0.90 ~ "negative_high_positive_low",
+      
+      positive_stability_high >= 0.90 & positive_stability_low >= 0.90 ~ "shared_positive",
+      negative_stability_high >= 0.90 & negative_stability_low >= 0.90 ~ "shared_negative",
+      
+      TRUE ~ "intermediate" ))
+
+# Classification summary
+edge_compare_signed %>%
+  count(edge_class_signed, sort = TRUE)
+
+
+saveRDS(edge_compare_signed, file.path(data_tmp_dir, "edge_compare_signed.rds"))
+edge_compare_signed <- readRDS(file.path(data_tmp_dir, "edge_compare_signed.rds"))
+
+# Extract signed-aware positive-specific candidate edges
+edge_candidates_positive_signed <- edge_compare_signed %>%
+  filter(edge_class_signed %in% c("high_positive_specific", "low_positive_specific")) %>%
+  mutate(edge_class = case_when(
+    edge_class_signed == "high_positive_specific" ~ "high_specific",
+    edge_class_signed == "low_positive_specific" ~ "low_specific"
+  )) %>%
+  select(edge_id, node1, node2, edge_class, edge_class_signed,
+         positive_stability_high, positive_stability_low, delta_positive_stability,
+         negative_stability_high, negative_stability_low,
+         all_stability_high, all_stability_low)
+
+edge_candidates_positive_signed %>%
+  count(edge_class)
+
+stopifnot(
+  nrow(edge_candidates_positive_signed) == 73,
+  n_distinct(edge_candidates_positive_signed$edge_id) == 73
+)
+
+
+## 6.2 --- null distribution ------------
+
+RhpcBLASctl::blas_set_num_threads(1)
+RhpcBLASctl::omp_set_num_threads(1)
+
+tp0 <- proc.time()
+
+rewiring_null_signed_pilot <- run_random_split_rewiring_null_signed(
+  genus_data = gen_network,
+  metadata = covar_df,
+  observed_high = edge_stability_high_signed$stability,
+  observed_low = edge_stability_low_signed$stability,
+  lambda = stars_all$lambda,
+  n_iter = 20,
+  group_size = 52,
+  n_subsamples = 50,
+  subsample_ratio = 0.8,
+  edge_cutoff = 0,
+  stable_cutoff = 0.90,
+  absent_cutoff = 0.10,
+  seed = 10010,
+  stability_seed = 10010,
+  ncores = 15
+)
+
+tp1 <- proc.time()
+tp1 - tp0
+# user   system  elapsed 
+# 4441.915   81.729  910.358 
+
+rewiring_null_signed_pilot$observed
+
+rewiring_null_signed_pilot$p_empirical
+
+summary(rewiring_null_signed_pilot$null$n_positive_total)
 
 
 
-# 5. Visualization-----------------
+tp0 <- proc.time()
 
-## .---- functions -------------
-## color setting
+rewiring_null_signed <- run_random_split_rewiring_null_signed(
+  genus_data = gen_network,
+  metadata = covar_df,
+  observed_high = edge_stability_high_signed$stability,
+  observed_low = edge_stability_low_signed$stability,
+  lambda = stars_all$lambda,
+  n_iter = 500,
+  group_size = 52,
+  n_subsamples = 50,
+  subsample_ratio = 0.8,
+  edge_cutoff = 0,
+  stable_cutoff = 0.90,
+  absent_cutoff = 0.10,
+  seed = 10010,
+  stability_seed = 10010,
+  ncores = 15)
 
-grp_cols_named <- c("Animal-leaning" = "#fc8d59", "Overall" = "grey65", "Plant-leaning" = "#99d594")
-grp_cols_short <- c(high = "#fc8d59",  overall = "grey65",low = "#99d594")
-edge_cols = c(high_specific = "#993404",low_specific = "#006d2c", shared_stable = "grey65")
+tp1 <- proc.time()
+tp1 - tp0
+# user    system   elapsed 
+# 63477.047   113.332  6615.921 
 
-##  functions for visualization 
+saveRDS(rewiring_null_signed, file.path(data_tmp_dir, "network_rewiring_signed_random_split_500.rds"))
+rewiring_null_signed <- readRDS(file.path(data_tmp_dir, "network_rewiring_signed_random_split_500.rds"))
 
-# 0. Load packages and shared settings
+rewiring_null_signed$observed
+
+rewiring_null_signed$p_empirical
+
+rewiring_null_signed$null %>%
+  summarise(
+    mean_positive = mean(n_positive_total),
+    median_positive = median(n_positive_total),
+    sd_positive = sd(n_positive_total),
+    q025_positive = quantile(n_positive_total, 0.025),
+    q975_positive = quantile(n_positive_total, 0.975),
+    mean_negative = mean(n_negative_total),
+    median_negative = median(n_negative_total))
+
+
+## 6.3 --- Visualize rewiring null distribution -----
+### SFig.: rewiring, Random-split null distributions ----------
+fig_rewiring_signed_obs <- tibble(
+  observed = rewiring_null_signed$observed$n_positive_total,
+  label = sprintf(
+    "Observed = %d\nEmpirical p = %.3f",
+    rewiring_null_signed$observed$n_positive_total,
+    rewiring_null_signed$p_empirical$p_empirical[1] ))
+
+fig_rewiring_signed_null <- ggplot(rewiring_null_signed$null, aes(x = n_positive_total)) +
+  geom_histogram(binwidth = 1, boundary = -0.5, fill = "grey75", color = "white", linewidth = 0.25) +
+  geom_vline(data = fig_rewiring_signed_obs, aes(xintercept = observed),
+             color = "#0072B2", linewidth = 0.9, inherit.aes = FALSE) +
+  geom_text(data = fig_rewiring_signed_obs, aes(x = Inf, y = Inf, label = label),
+            hjust = 1.08, vjust = 1.25, size = 3.5, inherit.aes = FALSE) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.25))) +
+  labs(x = "Subgroup-specific positive edges", y = "Number of random splits") +
+  theme_classic(base_size = 14, base_family = "sans") +
+  theme(axis.title = element_text(size = 12),
+        axis.text = element_text(size = 10))
+
+fig_rewiring_signed_null
+
+ggsave(file.path(fig_dir, "fig_rewiring_signed_null.png"), fig_rewiring_signed_null, width = 4, height = 4, dpi = 300)
+ggsave(file.path(fig_dir, "fig_rewiring_signed_null.svg"), fig_rewiring_signed_null, width = 4, height = 4)
+
+
+
+
+# 7. Edge specific stability -----------
+
+
+## 7.1 --- Candidates -----
+
+# Select signed-aware positive-specific edges from the primary network analysis
+edge_candidates <- edge_candidates_positive_signed %>%
+  transmute(edge_id, node1, node2, edge_class,
+            stability_high = positive_stability_high,
+            stability_low = positive_stability_low,
+            delta_stability = delta_positive_stability,
+            all_stability_high, all_stability_low)
+
+edge_candidates %>%
+  count(edge_class)
+
+
+# Verify consistency with the primary signed-aware edge classification
+stopifnot(setequal(
+  edge_candidates$edge_id,
+  edge_compare_signed %>%
+    filter(edge_class_signed %in% c("high_positive_specific", "low_positive_specific")) %>%
+    pull(edge_id)
+))
+
+# Align sample metadata with network data
+stopifnot(identical(rownames(gen_network), rownames(covar_df)))
+stopifnot(all(rownames(gen_network) %in% network_meta$sample_id))
+
+network_meta_moving <- network_meta[
+  match(rownames(gen_network), network_meta$sample_id), ,
+  drop = FALSE
+]
+
+stopifnot(
+  identical(rownames(gen_network), network_meta_moving$sample_id),
+  !anyNA(network_meta_moving$NIG2)
+)
+
+
+## 7.2 --- Moving windows -----
+
+# Rank samples by NIG2 and construct overlapping 52-sample windows
+moving_windows <- make_nig2_moving_windows(
+  sample_ids = rownames(gen_network),
+  nig2 = network_meta_moving$NIG2,
+  window_size = 52,
+  window_step = 4
+)
+
+moving_windows$parameters
+
+window_info <- moving_windows$info
+window_info
+
+nrow(window_info)
+# expected: 14
+
+# Verify window size and endpoint group membership
+stopifnot(
+  nrow(window_info) == 14,
+  length(moving_windows$members) == 14,
+  all(vapply(moving_windows$members, length, integer(1)) == 52),
+  setequal(moving_windows$members[[1]], rownames(network_split$median$low$genus)),
+  setequal(moving_windows$members[[14]], rownames(network_split$median$high$genus))
+)
+
+
+## 7.3 --- Stability within windows -----
+
+# Estimate signed-edge stability using the primary network specification
+RhpcBLASctl::blas_set_num_threads(1)
+RhpcBLASctl::omp_set_num_threads(1)
+
+tp0 <- proc.time()
+
+moving_fit_signed <- run_moving_window_stability(
+  genus_data = gen_network,
+  metadata = covar_df,
+  moving_windows = moving_windows,
+  lambda = stars_all$lambda,
+  n_subsamples = 50,
+  subsample_ratio = 0.8,
+  edge_cutoff = 0,
+  edge_mode = "all",
+  seed = 10010,
+  ncores = 14
+)
+
+tp1 <- proc.time()
+tp1 - tp0
+# user   system  elapsed 
+# 1539.057   89.613  155.188
+
+saveRDS(moving_fit_signed, file.path(data_tmp_dir, "network_moving_window_stability_signed_all.rds"))
+moving_fit_signed <- readRDS(file.path(data_tmp_dir, "network_moving_window_stability_signed_all.rds"))
+
+# Confirm the primary signed-network specification
+moving_fit_signed$parameters
+
+stopifnot(
+  isTRUE(all.equal(moving_fit_signed$parameters$lambda, stars_all$lambda)),
+  moving_fit_signed$parameters$edge_mode == "all",
+  moving_fit_signed$parameters$n_subsamples == 50,
+  moving_fit_signed$parameters$subsample_ratio == 0.8
+)
+
+# Collect all edges across all moving windows
+all_edge_moving_stability <- moving_fit_signed$stability %>%
+  mutate(edge_id = paste(pmin(node1, node2), pmax(node1, node2), sep = "|||"))
+
+if (!"NIG2_median" %in% names(all_edge_moving_stability)) {
+  all_edge_moving_stability <- all_edge_moving_stability %>%
+    left_join(window_info %>% select(window_id, NIG2_median), by = "window_id")
+}
+
+dim(all_edge_moving_stability)
+
+stopifnot(
+  nrow(all_edge_moving_stability) == nrow(window_info) * choose(ncol(gen_network), 2),
+  all(c("positive_stability", "negative_stability", "all_stability", "NIG2_median") %in%
+        names(all_edge_moving_stability)),
+  !anyNA(all_edge_moving_stability$positive_stability),
+  !anyNA(all_edge_moving_stability$NIG2_median)
+)
+
+# Retain the 73 signed-aware positive-specific candidate edges
+candidate_moving_stability <- all_edge_moving_stability %>%
+  inner_join(edge_candidates, by = "edge_id", suffix = c("_window", "_observed")) %>%
+  mutate(
+    edge_label = paste(node1_observed, node2_observed, sep = " — "),
+    edge_class = factor(edge_class, levels = c("high_specific", "low_specific"))
+  )
+
+dim(candidate_moving_stability)
+
+stopifnot(
+  nrow(candidate_moving_stability) == nrow(window_info) * nrow(edge_candidates),
+  n_distinct(candidate_moving_stability$edge_id) == 73,
+  all(candidate_moving_stability %>% count(edge_id) %>% pull(n) == 14)
+)
+
+# Verify that moving-window endpoints reproduce observed positive-edge stability
+moving_endpoint_qc <- candidate_moving_stability %>%
+  filter(window_id %in% c(1, nrow(window_info))) %>%
+  select(edge_id, window_id, positive_stability) %>%
+  mutate(endpoint = if_else(window_id == 1, "moving_low", "moving_high")) %>%
+  select(-window_id) %>%
+  pivot_wider(names_from = endpoint, values_from = positive_stability) %>%
+  left_join(edge_candidates %>% select(edge_id, stability_low, stability_high), by = "edge_id") %>%
+  mutate(diff_low = moving_low - stability_low,
+         diff_high = moving_high - stability_high)
+
+summary(moving_endpoint_qc$diff_low)
+summary(moving_endpoint_qc$diff_high)
+
+max(abs(moving_endpoint_qc$diff_low))
+max(abs(moving_endpoint_qc$diff_high))
+
+stopifnot(
+  nrow(moving_endpoint_qc) == 73,
+  !anyNA(moving_endpoint_qc$diff_low),
+  !anyNA(moving_endpoint_qc$diff_high),
+  max(abs(moving_endpoint_qc$diff_low)) < 1e-12,
+  max(abs(moving_endpoint_qc$diff_high)) < 1e-12
+)
+
+# Describe positive-edge stability across all 14 windows
+moving_gradient_all <- candidate_moving_stability %>%
+  arrange(edge_id, window_id) %>%
+  group_by(edge_id, node1_observed, node2_observed, edge_label, edge_class) %>%
+  summarise(
+    rho_all = suppressWarnings(cor(NIG2_median, positive_stability, method = "spearman")),
+    stability_low_end = positive_stability[which.min(window_id)],
+    stability_high_end = positive_stability[which.max(window_id)],
+    delta_end = stability_high_end - stability_low_end,
+    stability_min = min(positive_stability),
+    stability_max = max(positive_stability),
+    n_unique_stability = n_distinct(positive_stability),
+    .groups = "drop"
+  ) %>%
+  mutate(direction_consistent_all = case_when(
+    is.na(rho_all) ~ NA,
+    edge_class == "high_specific" & rho_all > 0 ~ TRUE,
+    edge_class == "low_specific" & rho_all < 0 ~ TRUE,
+    TRUE ~ FALSE
+  ))
+
+moving_all_summary <- moving_gradient_all %>%
+  group_by(edge_class) %>%
+  summarise(
+    n_edges = n(),
+    n_direction_consistent = sum(direction_consistent_all, na.rm = TRUE),
+    proportion_direction_consistent = mean(direction_consistent_all, na.rm = TRUE),
+    median_rho_all = median(rho_all, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+moving_all_summary
+
+
+# Exclude the two endpoint windows used for candidate selection
+moving_gradient_internal <- candidate_moving_stability %>%
+  filter(window_id > 1, window_id < nrow(window_info)) %>%
+  arrange(edge_id, window_id) %>%
+  group_by(edge_id, node1_observed, node2_observed, edge_label, edge_class) %>%
+  summarise(
+    rho_internal = suppressWarnings(cor(NIG2_median, positive_stability, method = "spearman")),
+    .groups = "drop"
+  ) %>%
+  mutate(direction_consistent_internal = case_when(
+    is.na(rho_internal) ~ NA,
+    edge_class == "high_specific" & rho_internal > 0 ~ TRUE,
+    edge_class == "low_specific" & rho_internal < 0 ~ TRUE,
+    TRUE ~ FALSE
+  ))
+
+moving_internal_summary <- moving_gradient_internal %>%
+  group_by(edge_class) %>%
+  summarise(
+    n_edges = n(),
+    n_direction_consistent = sum(direction_consistent_internal, na.rm = TRUE),
+    proportion_direction_consistent = mean(direction_consistent_internal, na.rm = TRUE),
+    median_rho_internal = median(rho_internal, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+moving_internal_summary
+
+moving_gradient_internal %>%
+  arrange(edge_class, desc(abs(rho_internal))) %>%
+  select(node1_observed, node2_observed, edge_class, rho_internal, direction_consistent_internal) %>%
+  print(n = nrow(edge_candidates))
+
+# Combine full-window and internal-window gradient summaries
+moving_gradient_summary <- moving_gradient_all %>%
+  left_join(moving_gradient_internal %>%
+              select(edge_id, rho_internal, direction_consistent_internal), by = "edge_id")
+
+# Preserve object naming used in downstream heatmaps
+candidate_moving_positive <- candidate_moving_stability
+
+stopifnot(
+  nrow(moving_gradient_summary) == 73,
+  nrow(candidate_moving_positive) == 14 * 73
+)
+
+
+## 7.4 --- heatmap -----------
+
+# Cluster positive-edge stability profiles separately within high- and low-NIG2-specific edges
+get_moving_cluster_order <- function(dat) {
+  mat <- dat %>%
+    select(edge_id, window_id, positive_stability) %>%
+    distinct() %>%
+    pivot_wider(names_from = window_id, values_from = positive_stability)
+  
+  edge_ids <- mat$edge_id
+  x <- mat %>% select(-edge_id) %>% as.matrix()
+  rownames(x) <- edge_ids
+  
+  if (anyNA(x)) stop("Missing positive-edge stability values in heatmap matrix.")
+  if (nrow(x) <= 1) return(edge_ids)
+  
+  hc <- hclust(dist(x, method = "euclidean"), method = "average")
+  hc$labels[hc$order]
+}
+## end----
+
+# Cluster edges within each subgroup-specific class
+order_high <- candidate_moving_stability %>%
+  filter(edge_class == "high_specific") %>%
+  get_moving_cluster_order()
+
+order_low <- candidate_moving_stability %>%
+  filter(edge_class == "low_specific") %>%
+  get_moving_cluster_order()
+
+edge_label_map <- candidate_moving_stability %>%
+  distinct(edge_id, edge_label, edge_class)
+
+edge_order_high <- edge_label_map %>%
+  filter(edge_id %in% order_high) %>%
+  slice(match(order_high, edge_id)) %>%
+  pull(edge_label)
+
+edge_order_low <- edge_label_map %>%
+  filter(edge_id %in% order_low) %>%
+  slice(match(order_low, edge_id)) %>%
+  pull(edge_label)
+
+edge_order <- c(edge_order_high, edge_order_low)
+
+# QC
+stopifnot(
+  length(order_high) == 45,
+  length(order_low) == 28,
+  length(edge_order) == 73,
+  n_distinct(candidate_moving_stability$edge_id) == 73,
+  nrow(candidate_moving_stability) == 14 * 73,
+  !anyNA(candidate_moving_stability$positive_stability)
+)
+
+
+## 7.5 --- Positive-edge random reference -----
+
+
+# Use the 73 signed-aware positive-specific candidates from Section 7.1
+edge_candidates_positive <- edge_candidates %>%
+  select(edge_id, node1, node2, edge_class, stability_high, stability_low, delta_stability)
+
+stopifnot(
+  nrow(edge_candidates_positive) == 73,
+  n_distinct(edge_candidates_positive$edge_id) == 73,
+  setequal(edge_candidates_positive$edge_id, candidate_moving_stability$edge_id)
+)
+
+RhpcBLASctl::blas_set_num_threads(1)
+RhpcBLASctl::omp_set_num_threads(1)
+
+tp0 <- proc.time()
+
+random_window_null_positive <- run_random_window_stability_null(
+  genus_data = gen_network,
+  metadata = covar_df,
+  candidate_edges = edge_candidates_positive,
+  lambda = stars_all$lambda,
+  n_iter = 500,
+  window_size = 52,
+  n_subsamples = 50,
+  subsample_ratio = 0.8,
+  edge_cutoff = 0,
+  edge_mode = "positive",
+  seed = 10010,
+  stability_seed = 10010,
+  ncores = 15)
+
+tp1 <- proc.time()
+tp1 - tp0
+# user    system   elapsed
+# 41257.206   376.141  4435.455
+
+saveRDS(random_window_null_positive,
+        file.path(data_tmp_dir,"network_random_window_positive_stability_null_lambda_all_500.rds"))
+
+random_window_null_positive <- readRDS(
+  file.path(data_tmp_dir,"network_random_window_positive_stability_null_lambda_all_500.rds"))
+
+
+# Load previously computed random pseudo-window reference
+random_window_null_positive <- readRDS(file.path(
+  data_tmp_dir, "network_random_window_positive_stability_null_lambda_all_500.rds"))
+
+random_window_null_positive$parameters
+
+stopifnot(
+  isTRUE(all.equal(random_window_null_positive$parameters$lambda, stars_all$lambda)),
+  random_window_null_positive$parameters$edge_mode == "positive",
+  nrow(random_window_null_positive$null_stability) == 500 * 73,
+  n_distinct(random_window_null_positive$null_stability$iteration) == 500,
+  nrow(random_window_null_positive$null_summary) == 73,
+  !anyDuplicated(random_window_null_positive$null_summary$edge_id),
+  setequal(edge_candidates_positive$edge_id, random_window_null_positive$null_summary$edge_id),
+  !anyNA(random_window_null_positive$null_summary$null_mean)
+)
+
+# Verify candidate classifications against the saved random-reference analysis
+candidate_class_qc <- edge_candidates_positive %>%
+  select(edge_id, edge_class) %>%
+  left_join(random_window_null_positive$null_summary %>%
+              select(edge_id, edge_class_null = edge_class), by = "edge_id")
+
+stopifnot(
+  !anyNA(candidate_class_qc$edge_class_null),
+  all(as.character(candidate_class_qc$edge_class) == as.character(candidate_class_qc$edge_class_null))
+)
+
+# Edge-specific random reference
+candidate_null_reference <- edge_candidates_positive %>%
+  left_join(random_window_null_positive$null_summary %>%
+              select(edge_id, null_mean, null_median, null_sd, null_q025, null_q975),
+            by = "edge_id") %>%
+  mutate(high_minus_null = stability_high - null_mean,
+         low_minus_null = stability_low - null_mean)
+
+candidate_null_reference %>%
+  group_by(edge_class) %>%
+  summarise(n_edges = n(), median_null = median(null_mean),
+            median_high_minus_null = median(high_minus_null),
+            median_low_minus_null = median(low_minus_null), .groups = "drop")
+
+# Add random reference to the 73 positive-edge moving-window profiles
+candidate_moving_positive <- candidate_moving_stability %>%
+  left_join(random_window_null_positive$null_summary %>%
+              select(edge_id, null_mean, null_median, null_sd, null_q025, null_q975),
+            by = "edge_id") %>%
+  mutate(positive_stability_relative = positive_stability - null_mean)
+
+stopifnot(
+  nrow(candidate_moving_positive) == 14 * 73,
+  !anyNA(candidate_moving_positive$positive_stability),
+  !anyNA(candidate_moving_positive$null_mean),
+  !anyNA(candidate_moving_positive$positive_stability_relative)
+)
+
+summary(candidate_moving_positive$positive_stability)
+summary(candidate_moving_positive$null_mean)
+summary(candidate_moving_positive$positive_stability_relative)
+
+
+## 7.5.1 --- Moving-window gradient summary
+
+moving_gradient_summary <- candidate_moving_positive %>%
+  group_by(edge_id, node1_observed, node2_observed, edge_class) %>%
+  summarise(
+    rho_all = suppressWarnings(cor(NIG2_median, positive_stability, method = "spearman")),
+    rho_internal = suppressWarnings(cor(
+      NIG2_median[window_id %in% 2:13],
+      positive_stability[window_id %in% 2:13], method = "spearman"
+    )),
+    mean_relative = mean(positive_stability_relative),
+    .groups = "drop")
+
+moving_gradient_summary %>%
+  group_by(edge_class) %>%
+  summarise(
+    n = n(), median_rho_all = median(rho_all, na.rm = TRUE),
+    median_rho_internal = median(rho_internal, na.rm = TRUE),
+    q25_rho_internal = quantile(rho_internal, 0.25, na.rm = TRUE),
+    q75_rho_internal = quantile(rho_internal, 0.75, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+moving_gradient_summary %>%
+  group_by(edge_class) %>%
+  summarise(
+    n = n(),
+    n_expected_direction = if (first(edge_class) == "high_specific") {
+      sum(rho_internal > 0, na.rm = TRUE)
+    } else {
+      sum(rho_internal < 0, na.rm = TRUE)
+    },
+    prop_expected_direction = n_expected_direction / n,
+    .groups = "drop"
+  )
+
+# Inspect edges with gradients opposite to the expected direction
+discordant_edges <- moving_gradient_summary %>%
+  filter((edge_class == "high_specific" & rho_internal <= 0) |
+           (edge_class == "low_specific" & rho_internal >= 0)) %>%
+  pull(edge_id)
+
+discordant_trajectory <- candidate_moving_positive %>%
+  filter(edge_id %in% discordant_edges) %>%
+  select(edge_id, edge_class, window_id, positive_stability,
+         null_mean, positive_stability_relative) %>%
+  arrange(edge_id, window_id)
+
+discordant_trajectory
+
+
+## 7.5.2 --- Prepare heatmap ordering
+
+# Order edges by internal-window Spearman correlation
+edge_order <- moving_gradient_summary %>%
+  mutate(class_order = if_else(edge_class == "high_specific", 1L, 2L),
+         rho_order = if_else(edge_class == "high_specific", -rho_internal, rho_internal)) %>%
+  arrange(class_order, rho_order) %>%
+  pull(edge_id)
+
+# Create consistent genus-pair labels
+edge_label_map <- candidate_moving_positive %>%
+  distinct(edge_id, node1_observed, node2_observed) %>%
+  mutate(edge_label = paste(node1_observed, node2_observed, sep = " – "))
+
+edge_label_order <- edge_label_map %>%
+  slice(match(edge_order, edge_id)) %>%
+  pull(edge_label)
+
+stopifnot(length(edge_label_order) == 73, n_distinct(edge_label_order) == 73)
+
+# Prepare plotting data for both raw and relative heatmaps
+candidate_moving_positive_plot <- candidate_moving_positive %>%
+  mutate(
+    edge_class_plot = factor(edge_class, levels = c("high_specific", "low_specific"),
+                             labels = c("High-NIG2-specific", "Low-NIG2-specific")),
+    edge_label = factor(paste(node1_observed, node2_observed, sep = " – "),
+                        levels = rev(edge_label_order))
+  )
+
+window_labels <- moving_windows$info %>%
+  transmute(window_id, NIG2_label = sprintf("%.1f", NIG2_median))
+
+
+## 7.5.3 --- Raw moving-window heatmap with random reference
+
+# Moving-window stability
+moving_raw_plot <- candidate_moving_positive_plot %>%
+  transmute(edge_id, edge_label, edge_class_plot,
+            x_pos = match(window_id, window_labels$window_id),
+            selection_frequency = positive_stability)
+
+# Edge-specific random reference
+random_reference_plot <- candidate_moving_positive_plot %>%
+  distinct(edge_id, edge_label, edge_class_plot, null_mean) %>%
+  transmute(edge_id, edge_label, edge_class_plot,
+            x_pos = 15.35, selection_frequency = null_mean)
+
+# Combine moving windows and random reference
+heatmap_raw_ref_data <- bind_rows(moving_raw_plot, random_reference_plot)
+
+stopifnot(
+  nrow(moving_raw_plot) == 14 * 73,
+  nrow(random_reference_plot) == 73,
+  nrow(heatmap_raw_ref_data) == 15 * 73,
+  !anyNA(heatmap_raw_ref_data$selection_frequency)
+)
+
+fig_moving_raw_ref <- ggplot(heatmap_raw_ref_data,
+                             aes(x = x_pos, y = edge_label, fill = selection_frequency)) +
+  geom_tile(width = 0.97, height = 0.97, color = "grey90", linewidth = 0.25) +
+  facet_grid(edge_class_plot ~ ., scales = "free_y", space = "free_y", switch = "y") +
+  scale_x_continuous(
+    breaks = c(1:14, 15.35),
+    labels = c(window_labels$NIG2_label, "Random ref."),
+    limits = c(0.5, 15.85),
+    expand = expansion(mult = c(0, 0))
+  ) +
+  scale_y_discrete(expand = expansion(mult = c(0, 0))) +
+  scale_fill_gradient(
+    low = "#FAFAFA", high = "#5B6F8A",
+    limits = c(0, 1), breaks = c(0, 0.25, 0.50, 0.75, 1),
+    name = "Selection\nfrequency"
+  ) +
+  labs(x = "Median NIG2 of moving window", y = NULL) +
+  theme_classic(base_size = 10, base_family = "sans") +
+  theme(
+    strip.background = element_blank(),
+    strip.placement = "outside",
+    strip.text.y.left = element_text(face = "bold", angle = 90, size = 9),
+    axis.title.x = element_text(size = 10, margin = margin(t = 8)),
+    axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, size = 8),
+    axis.text.y = element_text(size = 7.2, margin = margin(r = 1.5)),
+    axis.ticks.y = element_blank(),
+    axis.line.y = element_blank(),
+    panel.grid = element_blank(),
+    panel.spacing = unit(0.8, "lines"),
+    legend.title = element_text(size = 9),
+    legend.text = element_text(size = 8),
+    legend.key.height = unit(1.5, "cm")
+  )
+
+fig_moving_raw_ref
+
+ggsave(file.path(fig_dir, "fig_moving_raw_ref.png"), fig_moving_raw_ref, width = 8, height = 8, dpi = 300)
+ggsave(file.path(fig_dir, "fig_moving_raw_ref.svg"), fig_moving_raw_ref, width = 8, height = 8)
+
+
+
+## 7.5.4 --- Relative moving-window heatmap 
+
+# relative_lim <- max(abs(candidate_moving_positive_plot$positive_stability_relative), na.rm = TRUE)
+
+fig_moving_relative_left <- ggplot(candidate_moving_positive_plot,
+                              aes(x = factor(window_id, levels = window_labels$window_id),
+                                  y = edge_label, fill = positive_stability_relative)) +
+  geom_tile(color = "grey90", linewidth = 0.25) +
+  facet_grid(edge_class_plot ~ ., scales = "free_y", space = "free_y", switch = "y") +
+  scale_x_discrete(
+    labels = setNames(window_labels$NIG2_label, window_labels$window_id),
+    expand = expansion(mult = c(0, 0))
+  ) +
+  scale_y_discrete(expand = expansion(mult = c(0, 0))) +
+  scale_fill_gradient2(
+    low = "#5B8DB8", mid = "#FAFAFA", high = "#D96B5F",
+    midpoint = 0, # limits = c(-relative_lim, relative_lim),
+    limits = c(-1, 1),
+    breaks = seq(-1, 1, length.out = 5),
+    # name = expression(Delta*" selection\nfrequency")
+    name = "Δ selection frequency\nvs. random windows"
+  ) +
+  labs(x = "Median NIG2 of moving window", y = NULL) +
+  theme_classic(base_size = 10, base_family = "sans") +
+  theme(
+    strip.background = element_blank(),
+    strip.placement = "outside",
+    strip.text.y.left = element_text(face = "bold", angle = 90, size = 9),
+    axis.title.x = element_text(size = 10, margin = margin(t = 8)),
+    axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, size = 8),
+    axis.text.y = element_text(size = 7.2, margin = margin(r = 1.5)),
+    axis.ticks.y = element_blank(),
+    axis.line.y = element_blank(),
+    panel.spacing = unit(0.8, "lines"),
+    panel.grid = element_blank(),
+    legend.title = element_text(size = 9),
+    legend.text = element_text(size = 8),
+    legend.key.height = unit(1.5, "cm")
+  )
+
+fig_moving_relative_left
+
+ggsave(file.path(fig_dir, "fig_moving_relative.png"), fig_moving_relative_left, width = 8, height = 9, dpi = 300)
+ggsave(file.path(fig_dir, "fig_moving_relative.svg"), fig_moving_relative_left, width = 8, height = 9)
+
+
+## 7.5.5 --- Final consistency QC
+stopifnot(
+  nrow(edge_candidates) == 73,
+  nrow(candidate_null_reference) == 73,
+  nrow(candidate_moving_positive) == 14 * 73,
+  nrow(candidate_moving_positive_plot) == 14 * 73,
+  nrow(moving_gradient_summary) == 73,
+  nrow(random_reference_plot) == 73,
+  nrow(heatmap_raw_ref_data) == 15 * 73,
+  setequal(edge_candidates$edge_id, candidate_null_reference$edge_id),
+  setequal(edge_candidates$edge_id, candidate_moving_positive$edge_id),
+  setequal(edge_candidates$edge_id, random_reference_plot$edge_id)
+)
+
+# Verify relative stability calculations
+stopifnot(
+  isTRUE(all.equal(
+    candidate_moving_positive$positive_stability_relative,
+    candidate_moving_positive$positive_stability - candidate_moving_positive$null_mean
+  ))
+)
+
+
+
+###  B：relative-to-random summary ----------
+
+edge_order <- moving_gradient_summary %>%
+  mutate(class_order = if_else(edge_class == "high_specific", 1L, 2L),
+    rho_order = if_else(edge_class == "high_specific",-rho_internal,rho_internal)) %>%
+  arrange(class_order, rho_order) %>%
+  pull(edge_id)
+
+candidate_moving_positive <- candidate_moving_positive %>%
+  mutate(edge_id_plot = factor(edge_id, levels = rev(edge_order)) )
+
+
+relative_lim <- max(abs(candidate_moving_positive$positive_stability_relative),  na.rm = TRUE)
+
+
+moving_relative_summary <- candidate_moving_positive %>%
+  group_by(edge_class, window_id) %>%
+  summarise(
+    median_relative = median(positive_stability_relative),
+    q25_relative = quantile(positive_stability_relative, 0.25),
+    q75_relative = quantile(positive_stability_relative, 0.75),
+    .groups = "drop"
+  )
+
+
+fig_moving_relative_summary <- ggplot(moving_relative_summary,
+    aes(x = window_id,y = median_relative,group = edge_class,color = edge_class)) +
+  geom_hline(yintercept = 0,linetype = "dotted",color = "grey55") +
+  geom_ribbon(aes(ymin = q25_relative,  ymax = q75_relative,fill = edge_class), alpha = 0.15, color = NA) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.5) +
+  labs(x = "NIG2 moving window",y = expression(Delta*" stability vs random reference"),
+    color = NULL, fill = NULL) +
+  theme_classic()
+
+fig_moving_relative_summary
+
+moving_windows$info$NIG2_median
+
+window_axis <- moving_windows$info %>%
+  select(window_id, NIG2_median)
+
+moving_relative_summary <- candidate_moving_positive %>%
+  group_by(edge_class, window_id) %>%
+  summarise(
+    median_relative = median(positive_stability_relative),
+    q25_relative = quantile(positive_stability_relative, 0.25),
+    q75_relative = quantile(positive_stability_relative, 0.75),
+    .groups = "drop") %>%
+  left_join(window_axis,by = "window_id")
+
+fig_moving_relative_summary <- ggplot(moving_relative_summary,aes(
+    x = NIG2_median,y = median_relative,group = edge_class, color = edge_class)) +
+  geom_hline(yintercept = 0, linetype = "dotted",color = "grey55",linewidth = 0.5) +
+  geom_ribbon(aes(ymin = q25_relative, ymax = q75_relative,fill = edge_class),alpha = 0.15,color = NA) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 2) +
+  scale_x_continuous(breaks = window_axis$NIG2_median,
+                     labels = scales::label_number(accuracy = 0.1)) +
+  labs(x = "Median NIG2 of moving window",y = expression(Delta*" positive-edge selection frequency"),
+    color = NULL, fill = NULL) +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 90,hjust = 1))
+
+fig_moving_relative_summary
+
+ggsave(file.path(fig_dir, "fig_moving_relative_summary.png"), width = 5, height = 3.5, dpi = 300)
+ggsave(file.path(fig_dir, "fig_moving_relative_summary.svg"), width = 5, height = 3.5)
+
+moving_relative_summary2 <- candidate_moving_positive %>%
+  group_by(edge_class, window_id) %>%
+  summarise(
+    median_relative = median(positive_stability_relative),
+    q25_relative = quantile(positive_stability_relative, 0.25),
+    q75_relative = quantile(positive_stability_relative, 0.75),
+    
+    n_edges = n(),
+    n_above_null = sum(positive_stability_relative > 0),
+    prop_above_null = mean(positive_stability_relative > 0),
+    
+    n_below_null = sum(positive_stability_relative < 0),
+    prop_below_null = mean(positive_stability_relative < 0),
+    
+    .groups = "drop") %>%
+  left_join(window_axis,by = "window_id")
+
+moving_relative_summary2 %>%
+  select(edge_class,window_id,NIG2_median,median_relative,prop_above_null,prop_below_null)
+
+
+
+## 7.7 Diet-specific stability of NIG2 candidate edges ----
+
+stopifnot(identical(rownames(gen_network), rownames(covar_df)),
+          "edge_mode" %in% names(formals(network_edge_stability)))
+
+# Covariates: original model excluding Diet indicators
+covars_diet <- c("energy_scaled", "age_scaled", "BMI_scaled", "sex_female")
+stopifnot(all(covars_diet %in% colnames(covar_df)))
+
+# Reconstruct Diet groups from the original dummy variables
+diet_flags <- as.matrix(covar_df[, c("diet_vegetarian", "diet_vegan"), drop = FALSE])
+
+stopifnot(
+  !anyNA(diet_flags),
+  all(diet_flags %in% c(0, 1)),
+  all(rowSums(diet_flags) <= 1))
+
+diet_label <- ifelse(diet_flags[, "diet_vegan"] == 1, "Vegan",
+                     ifelse(diet_flags[, "diet_vegetarian"] == 1, "Vegetarian", "Omnivore"))
+names(diet_label) <- rownames(covar_df)
+
+diet_levels <- c("Omnivore", "Vegetarian", "Vegan")
+diet_ids <- setNames(lapply(diet_levels, function(g) {
+  rownames(gen_network)[diet_label[rownames(gen_network)] == g]
+}), diet_levels)
+
+# Sample-size QC
+diet_sample_qc <- tibble(Diet = diet_levels,n = vapply(diet_ids, length, integer(1))) %>%
+  mutate(n_subsample = floor(n * 0.8))
+
+diet_sample_qc
+stopifnot(all(diet_sample_qc$n > 0))
+
+# Covariate variability QC
+diet_covariate_qc <- bind_rows(lapply(diet_levels, function(g) {
+  tibble(Diet = g,
+         covariate = covars_diet,
+         n_unique = vapply(covars_diet, function(v) {
+           length(unique(na.omit(covar_df[diet_ids[[g]], v])))
+    }, integer(1)))}))
+
+diet_covariate_qc
+
+stopifnot(all(diet_covariate_qc$n_unique > 1))
+
+# Fixed candidate set selected from the original NIG2 analysis
+edge_candidates_diet <- candidate_moving_positive %>%
+  distinct(edge_id, edge_class)
+
+stopifnot(
+  nrow(edge_candidates_diet) == 73,
+  !anyDuplicated(edge_candidates_diet$edge_id),
+  setequal(edge_candidates_diet$edge_class, c("high_specific", "low_specific"))
+)
+
+edge_candidates_diet %>%
+  count(edge_class)
+# Expected: high_specific = 45, low_specific = 28
+
+
+RhpcBLASctl::blas_set_num_threads(1)
+RhpcBLASctl::omp_set_num_threads(1)
+
+tp0 <- proc.time()
+
+diet_stability_fits <- parallel::mclapply(diet_ids, function(ids) {
+  network_edge_stability(
+    genus_data = gen_network[ids, , drop = FALSE],
+    metadata = covar_df[ids, covars_diet, drop = FALSE],
+    lambda = stars_all$lambda,
+    n_subsamples = 50,
+    subsample_ratio = 0.8,
+    edge_cutoff = 0,
+    edge_mode = "all",
+    seed = 10010)
+}, mc.cores = 3, mc.set.seed = FALSE)
+
+tp1 <- proc.time()
+tp1 - tp0
+# user   system  elapsed 
+# 1001.134   26.213  773.889
+
+saveRDS(diet_stability_fits, file.path(data_tmp_dir, "diet_stability_fits.rds"))
+diet_stability_fits <- readRDS(file.path(data_tmp_dir, "diet_stability_fits.rds"))
+
+stopifnot(
+  !any(vapply(diet_stability_fits, inherits, logical(1), "try-error")),
+  all(vapply(diet_stability_fits, function(x) {
+    nrow(x$stability) == choose(ncol(gen_network), 2)
+  }, logical(1)))
+)
+
+diet_stability_73 <- bind_rows(lapply(diet_levels, function(g) {
+  
+  diet_stability_fits[[g]]$stability %>%
+    inner_join(edge_candidates_diet, by = "edge_id") %>%
+    mutate(Diet = g, n_group = length(diet_ids[[g]])) %>%
+    select(
+      Diet, n_group, edge_id, node1, node2, edge_class,
+      positive_stability, negative_stability, all_stability
+    )
+  
+}))
+
+diet_stability_73$Diet <- factor(diet_stability_73$Diet, levels = diet_levels)
+
+stopifnot(
+  nrow(diet_stability_73) == 73 * 3,
+  all(table(diet_stability_73$Diet) == 73),
+  !anyNA(diet_stability_73[, c(
+    "positive_stability", "negative_stability", "all_stability"
+  )]),
+  all(abs(diet_stability_73$all_stability -
+            diet_stability_73$positive_stability -
+            diet_stability_73$negative_stability) < 1e-12)
+)
+
+diet_stability_73
+
+diet_stability_wide <- diet_stability_73 %>%
+  select(edge_id, edge_class, Diet, positive_stability) %>%
+  pivot_wider(names_from = Diet,
+              values_from = positive_stability,
+              names_prefix = "S_" )
+
+diet_stability_wide
+# Expected: 73 rows
+
+diet_stability_summary <- diet_stability_73 %>%
+  group_by(Diet, edge_class) %>%
+  summarise(
+    n_edges = n(),
+    mean_positive = mean(positive_stability),
+    median_positive = median(positive_stability),
+    n_positive_50 = sum(positive_stability >= 0.50),
+    n_positive_90 = sum(positive_stability >= 0.90),
+    n_negative_50 = sum(negative_stability >= 0.50),
+    .groups = "drop")
+
+diet_stability_summary
+
+
+diet_stability_results <- list(
+  sample_qc = diet_sample_qc,
+  covariate_qc = diet_covariate_qc,
+  covariates = covars_diet,
+  fits = diet_stability_fits,
+  stability_73 = diet_stability_73,
+  stability_wide = diet_stability_wide,
+  summary = diet_stability_summary,
+  parameters = list(
+    lambda = stars_all$lambda,
+    n_subsamples = 50,
+    subsample_ratio = 0.8,
+    edge_mode = "all",
+    seed = 10010))
+
+saveRDS(diet_stability_results,
+        file.path(data_tmp_dir, "network_diet_stability_73.rds"))
+
+# # Load previous results
+# diet_stability_results_old <- readRDS(
+#   file.path(data_tmp_dir, "network_diet_stability_73.rds")
+# )
+# 
+# # Exact comparison
+# identical(diet_stability_results, diet_stability_results_old)
+# 
+# # Comparison allowing minor numerical differences
+# all.equal(diet_stability_results, diet_stability_results_old)
+# 
+# # Component-wise comparison
+# sapply(names(diet_stability_results), function(x) {
+#   identical(diet_stability_results[[x]],
+#             diet_stability_results_old[[x]])
+# })
+# 
+# lapply(names(diet_stability_results), function(x) {
+#   all.equal(diet_stability_results[[x]],
+#             diet_stability_results_old[[x]])
+# }) %>%
+#   setNames(names(diet_stability_results))
+
+
+### Diet-centered positive-edge stability ----
+
+diet_stability_relative <- diet_stability_73 %>%
+  group_by(edge_id) %>%
+  mutate(mean_diet_stability = mean(positive_stability),
+    relative_stability = positive_stability - mean_diet_stability) %>%
+  ungroup()
+
+# QC
+diet_stability_relative %>%
+  group_by(edge_id) %>%
+  summarise(mean_relative = mean(relative_stability), .groups = "drop") %>%
+  summarise(max_abs_mean = max(abs(mean_relative)))
+# Expected: approximately 0
+
+
+### Diet-centered stability heatmap ----
+
+# Reuse the exact edge ordering from the moving-window figure
+moving_plot_data <- fig_moving_relative_left$data
+y_var <- rlang::as_name(rlang::get_expr(fig_moving_relative_left$mapping$y))
+
+edge_plot_ref <- moving_plot_data %>%
+  dplyr::transmute(edge_id, edge_label_plot = .data[[y_var]], edge_class_plot) %>%
+  distinct()
+# object 'edge_class_plot' not found
+
+stopifnot(
+  nrow(edge_plot_ref) == 73,
+  is.factor(edge_plot_ref$edge_label_plot),
+  !anyDuplicated(edge_plot_ref$edge_id)
+)
+
+diet_relative_plot <- diet_stability_relative %>%
+  left_join(edge_plot_ref, by = "edge_id") %>%
+  mutate(Diet = factor(Diet, levels = c("Omnivore", "Vegetarian", "Vegan")))
+
+stopifnot(
+  nrow(diet_relative_plot) == 219,
+  !anyNA(diet_relative_plot$edge_label_plot),
+  !anyNA(diet_relative_plot$edge_class_plot),
+  all(table(diet_relative_plot$edge_id) == 3)
+)
+
+# Symmetric color limits around zero
+diet_fill_lim <- max(abs(diet_relative_plot$relative_stability))
+
+common_fill_lim <- max(
+  abs(candidate_moving_positive$positive_stability_relative),
+  abs(diet_stability_relative$relative_stability),
+  na.rm = TRUE
+)
+
+common_fill_lim <- ceiling(common_fill_lim * 10) / 10
+common_fill_lim
+
+fig_diet_relative <- ggplot(diet_relative_plot, aes(x = Diet, y = edge_label_plot, fill = relative_stability)) +
+  geom_tile(color = "grey90", linewidth = 0.25) +
+  facet_grid(edge_class_plot ~ ., scales = "free_y",space = "free_y", switch = "y") +
+  scale_fill_gradient2(low = "#4055A4", mid = "#FAFAFA",high = "#C13D72",  midpoint = 0,
+    limits = c(-1, 1), breaks = seq(-1, 1, length.out = 5), 
+    labels = scales::label_number(accuracy = 0.1),
+    # name = "Δ selection\nfrequency"
+    name = "Δ selection frequency\nvs. Diet-group mean") +
+  scale_y_discrete(expand = expansion(add = 0)) +
+  labs(x = "Diet group", y = NULL) +
+  scale_x_discrete(limits = c("Vegan", "Vegetarian", "Omnivore"))+
+  theme_classic(base_size = 10, base_family = "sans") +
+  theme(
+    strip.background = element_blank(),
+    strip.placement = "outside",
+    strip.text.y.left = element_text(face = "bold", angle = 90, size = 9),
+    axis.title.x = element_text(size = 10, margin = margin(t = 8)),
+    axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, size = 8),
+    axis.text.y = element_text(size = 7, margin = margin(r = 3)),
+    axis.ticks.y = element_blank(),
+    axis.line.y = element_blank(),
+    panel.spacing = unit(0.8, "lines"),
+    legend.title = element_text(size = 9),
+    legend.text = element_text(size = 8),
+    legend.key.height = unit(1.5, "cm") )
+
+fig_diet_relative
+
+ggsave(file.path(fig_dir, "fig_diet_relative.png"), fig_diet_relative, width = 6.6, height = 9, dpi = 300)
+ggsave(file.path(fig_dir, "fig_diet_relative.svg"), fig_diet_relative, width = 6.6, height = 9)
+
+diet_pattern_summary <- diet_stability_relative %>%
+  group_by(edge_class, Diet) %>%
+  summarise(
+    n_edges = n(),
+    median_delta = median(relative_stability),
+    mean_delta = mean(relative_stability),
+    prop_positive = mean(relative_stability > 0),
+    .groups = "drop")
+
+diet_pattern_summary
+
+
+
+# 8. Supp table: Candidate microbial associations ------------
 
 library(dplyr)
 library(tidyr)
+
+# 8.1 Signed-aware candidate edge stability 
+edge_table_base <- edge_compare_signed %>%
+  filter(edge_class_signed %in% c("high_positive_specific", "low_positive_specific")) %>%
+  transmute(
+    edge_id,
+    Edge_class = recode(edge_class_signed,
+                        high_positive_specific = "High-NIG2-specific",
+                        low_positive_specific = "Low-NIG2-specific"),
+    Positive_high = positive_stability_high,
+    Positive_low = positive_stability_low,
+    Negative_high = negative_stability_high,
+    Negative_low = negative_stability_low,
+    All_high = all_stability_high,
+    All_low = all_stability_low )
+
+stopifnot(nrow(edge_table_base) == 73, n_distinct(edge_table_base$edge_id) == 73)
+
+
+# 8.2 Genus pair information and random reference 
+edge_table_info <- candidate_moving_positive %>%
+  distinct(edge_id, node1_observed, node2_observed) %>%
+  rename(Genus_1 = node1_observed, Genus_2 = node2_observed)
+
+edge_table_reference <- candidate_moving_positive %>%
+  group_by(edge_id) %>%
+  summarise(Random_reference_mean = first(null_mean), .groups = "drop")
+
+
+# 8.3 Moving-window positive selection frequencies 
+edge_table_moving <- candidate_moving_positive %>%
+  select(edge_id, window_id, positive_stability) %>%
+  mutate(Window = sprintf("W%02d", window_id)) %>%
+  select(edge_id, Window, positive_stability) %>%
+  pivot_wider(names_from = Window, values_from = positive_stability)
+
+window_cols <- sprintf("W%02d", 1:14)
+
+window_metadata <- candidate_moving_positive %>%
+  distinct(window_id, NIG2_median) %>%
+  arrange(window_id) %>%
+  mutate(Window = sprintf("W%02d", window_id)) %>%
+  select(Window, NIG2_median)
+
+stopifnot(nrow(window_metadata) == 14)
+
+
+# 8.4 Diet-specific positive selection frequencies
+edge_table_diet <- diet_stability_73 %>%
+  transmute(edge_id, Diet = as.character(Diet), positive_stability) %>%
+  pivot_wider(names_from = Diet, values_from = positive_stability,
+              names_prefix = "Diet_")
+
+diet_cols <- c("Diet_Vegan", "Diet_Vegetarian", "Diet_Omnivore")
+
+
+# 8.5 Internal-window Spearman gradients 
+edge_table_gradient <- moving_gradient_internal %>%
+  distinct(edge_id, rho_internal, direction_consistent_internal) %>%
+  rename(Spearman_rho_internal = rho_internal,
+         Expected_direction = direction_consistent_internal)
+
+
+# 8.6 Combine all information
+supp_network_edges <- edge_table_base %>%
+  left_join(edge_table_info, by = "edge_id") %>%
+  left_join(edge_table_reference, by = "edge_id") %>%
+  left_join(edge_table_moving, by = "edge_id") %>%
+  left_join(edge_table_diet, by = "edge_id") %>%
+  left_join(edge_table_gradient, by = "edge_id") %>%
+  mutate(Edge_class = factor(Edge_class,
+                             levels = c("High-NIG2-specific", "Low-NIG2-specific"))) %>%
+  arrange(Edge_class, Genus_1, Genus_2) %>%
+  select(
+    Genus_1, Genus_2, Edge_class,
+    Positive_high, Positive_low,
+    Negative_high, Negative_low,
+    All_high, All_low,
+    Random_reference_mean,
+    all_of(window_cols),
+    all_of(diet_cols),
+    Spearman_rho_internal, Expected_direction,
+    edge_id  )
+
+
+# 8.7 Quality control 
+stopifnot(
+  nrow(supp_network_edges) == 73,
+  n_distinct(supp_network_edges$edge_id) == 73,
+  sum(supp_network_edges$Edge_class == "High-NIG2-specific") == 45,
+  sum(supp_network_edges$Edge_class == "Low-NIG2-specific") == 28,
+  all(!is.na(supp_network_edges$Spearman_rho_internal)),
+  all(!is.na(supp_network_edges$Random_reference_mean)),
+  all(!is.na(as.matrix(supp_network_edges[, window_cols]))),
+  all(!is.na(as.matrix(supp_network_edges[, diet_cols]))))
+
+# Verify the signed-aware 90/10 classification
+stopifnot(all(with(filter(supp_network_edges, Edge_class == "High-NIG2-specific"),
+    Positive_high >= 0.90 & All_low <= 0.10 )),
+  all(with(filter(supp_network_edges, Edge_class == "Low-NIG2-specific"),
+    Positive_low >= 0.90 & All_high <= 0.10 )))
+
+supp_network_edges %>%
+  group_by(Edge_class) %>%
+  summarise(n_edges = n(),
+    n_expected_direction = sum(Expected_direction),
+    median_rho = median(Spearman_rho_internal),
+    .groups = "drop")
+
+
+# 8.8 Export supplementary table
+output_xlsx <- file.path(table_dir, "Supplementary_Table_Network_Edges.xlsx")
+
+writexl::write_xlsx(list(
+    Candidate_edges = supp_network_edges %>% mutate(Edge_class = as.character(Edge_class)),
+    Moving_windows = window_metadata),
+  path = output_xlsx)
+
+write.csv(supp_network_edges,
+          file.path(table_dir, "Supplementary_Table_Network_Edges.csv"),
+          row.names = FALSE)
+
+message("Supplementary table saved: ", output_xlsx)
+ 
+# 8.9 Inspect direction-inconsistent candidate associations
+gradient_exceptions <- supp_network_edges %>%
+  filter(!Expected_direction) %>%
+  select(Genus_1, Genus_2, Edge_class,
+         Spearman_rho_internal, Expected_direction)
+
+gradient_exceptions
+
+stopifnot(nrow(gradient_exceptions) == 3)
+
+
+# 9. Tile vs random -------------
+
+## 9.1 -- windows ---------
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(writexl)
+
+# step 1. Load existing results
+random_window_null_positive <- readRDS(file.path(data_tmp_dir, "network_random_window_positive_stability_null_lambda_all_500.rds"))
+
+supp_network_edges <- read.csv(file.path(table_dir, "Supplementary_Table_Network_Edges.csv"), check.names = FALSE)
+
+# 2. Random reference: 73 edges × 500 random subsets
+null_long <- random_window_null_positive$null_stability %>%
+  transmute(edge_id = as.character(edge_id),
+            iteration = iteration,
+            f_null = as.numeric(stability_null))
+
+# 3. Observed frequencies: 73 edges × 14 sliding windows
+obs_long <- supp_network_edges %>%
+  mutate(edge_id = as.character(edge_id)) %>%
+  select(any_of(c("edge_id", "Genus_1", "Genus_2", "Edge_class")),
+         matches("^W(0[1-9]|1[0-4])$")) %>%
+  pivot_longer(cols = matches("^W(0[1-9]|1[0-4])$"),names_to = "window",values_to = "f_obs") %>%
+  mutate(window_id = as.integer(sub("W", "", window)),
+         internal_window = window_id %in% 2:13)
+
+# 4. Validate matching and frequency ranges
+stopifnot(
+  nrow(obs_long) == 73 * 14,
+  nrow(null_long) == 73 * 500,
+  setequal(obs_long$edge_id, null_long$edge_id),
+  all(dplyr::between(obs_long$f_obs, 0, 1)),
+  all(dplyr::between(null_long$f_null, 0, 1)))
+
+null_by_edge <- split(null_long$f_null, null_long$edge_id)
+
+## step 2. empirical and logistic tests
+# Compare one observed edge-window frequency with its random reference
+compare_edge_window <- function(f_obs, f_null, n_subsamples = 50) {
+  
+  B <- length(f_null)
+  null_mean <- mean(f_null)
+  
+  # A. Empirical two-sided comparison
+  p_empirical <- (1 + sum(abs(f_null - null_mean) >= abs(f_obs - null_mean) - 1e-12)) / (B + 1)
+  
+  # B. Grouped quasibinomial logistic regression
+  log_OR <- NA_real_
+  p_logistic <- NA_real_
+  
+  if (length(unique(f_null)) > 1 && f_obs > 0 && f_obs < 1) {
+    
+    dat <- tibble(selected = round(c(f_null, f_obs) * n_subsamples),
+      group = factor(c(rep("Random", B), "Observed"),levels = c("Random", "Observed"))) %>%
+      mutate(not_selected = n_subsamples - selected)
+    
+    fit <- tryCatch(suppressWarnings(glm(cbind(selected, not_selected) ~ group,
+            family = quasibinomial(link = "logit"), data = dat)),
+      error = function(e) NULL)
+    
+    if (!is.null(fit) && fit$converged) {
+      cf <- summary(fit)$coefficients
+      
+      if ("groupObserved" %in% rownames(cf)) {
+        estimate <- unname(coef(fit)["groupObserved"])
+        p_value <- cf["groupObserved", ncol(cf)]
+        
+        if (is.finite(estimate) && abs(estimate) < 12 && is.finite(p_value)) {
+          log_OR <- estimate
+          p_logistic <- p_value 
+          } }}}
+  
+  tibble(
+    null_mean = null_mean,
+    null_sd = sd(f_null),
+    null_q025 = unname(quantile(f_null, 0.025)),
+    null_q975 = unname(quantile(f_null, 0.975)),
+    delta_frequency = f_obs - null_mean,
+    p_empirical = p_empirical,
+    log_OR = log_OR,
+    OR_logistic = exp(log_OR),
+    p_logistic = p_logistic )}
+# end ----
+
+
+
+## step 3. 1022 edge-window combinations
+# Run both tests
+edge_window_tests <- obs_long %>%
+  mutate(test_results = map2(f_obs, edge_id,~ compare_edge_window(.x, null_by_edge[[.y]]) ) ) %>%
+  unnest(test_results) %>%
+  mutate(
+    FDR_empirical = p.adjust(p_empirical, method = "BH"),
+    FDR_logistic = p.adjust(p_logistic, method = "BH"),
+    empirical_nominal = p_empirical < 0.05,
+    logistic_nominal = p_logistic < 0.05,
+    empirical_FDR = FDR_empirical < 0.1,
+    logistic_FDR = FDR_logistic < 0.1 )
+
+# Focus on the 12 internal sliding windows
+internal_tests <- edge_window_tests %>%
+  filter(internal_window)
+
+
+# 1. Within-edge BH correction across 12 internal sliding windows
+edge_window_tests_new <- edge_window_tests %>%
+  filter(internal_window) %>%
+  group_by(edge_id) %>%
+  mutate(FDR_empirical_edge = p.adjust(p_empirical, method = "BH")) %>%
+  ungroup() %>%
+  mutate(window_idx = as.integer(sub("^W", "", as.character(window_id))),
+         sig_marker = case_when(
+           FDR_empirical_edge < 0.10 ~ "FDR < 0.10",
+           p_empirical < 0.05 ~ "Nominal p < 0.05",
+           TRUE ~ NA_character_  ) )
+
+# 2. Summary
+sig_summary <- edge_window_tests_new %>%
+  summarise(
+    n_comparisons = n(),
+    nominal_p05 = sum(p_empirical < 0.05, na.rm = TRUE),
+    FDR_010 = sum(FDR_empirical_edge < 0.10, na.rm = TRUE),
+    n_edges_FDR_010 = n_distinct(edge_id[which(FDR_empirical_edge < 0.10)])  )
+
+print(sig_summary)
+
+# 3. Prepare significance annotations
+sig_data <- edge_window_tests_new %>%
+  select(edge_id, window_idx, p_empirical,
+         FDR_empirical_edge, sig_marker)
+
+# 4. Prepare plot data
+moving_plot_sig <- candidate_moving_positive_plot
+
+# Recover edge_id if it is not present
+if (!"edge_id" %in% names(moving_plot_sig)) {
+  
+  if (!all(c("edge_id", "edge_label") %in% names(supp_network_edges))) {
+    stop("Cannot match edges: an edge_id-to-edge_label mapping is required.")
+  }
+  
+  edge_lookup <- supp_network_edges %>%
+    distinct(edge_id, edge_label)
+  
+  if (anyDuplicated(edge_lookup$edge_label)) {
+    stop("edge_label is not unique. Match using the original edge_id instead.")
+  }
+  
+  moving_plot_sig <- moving_plot_sig %>%
+    left_join(edge_lookup, by = "edge_label")
+}
+
+# Match using edge_id and window index
+moving_plot_sig <- moving_plot_sig %>%
+  mutate(edge_id = as.character(edge_id),
+         window_idx = as.integer(sub("^W", "", as.character(window_id)))) %>%
+  left_join(sig_data, by = c("edge_id", "window_idx"))
+
+# Check matching
+cat("Matched comparisons:", sum(!is.na(moving_plot_sig$p_empirical)), "\n")
+cat("Significance markers:", sum(!is.na(moving_plot_sig$sig_marker)), "\n")
+
+# Extract cells requiring annotations
+sig_plot_data <- moving_plot_sig %>%
+  filter(!is.na(sig_marker)) %>%
+  mutate(sig_marker = factor(sig_marker,levels = c("Nominal p < 0.05", "FDR < 0.10")))
+
+
+# 5. Add significance markers to the existing heatmap
+fig_moving_relative_sig <- fig_moving_relative +
+  geom_point(data = sig_plot_data, aes(
+    x = factor(window_id, levels = window_labels$window_id),y = edge_label,shape = sig_marker),
+    inherit.aes = FALSE,color = "black",size = 2.0, stroke = 0.65) +
+  scale_shape_manual(values = c("Nominal p < 0.05" = 1, "FDR < 0.10" = 8),
+    name = "Empirical comparison",drop = FALSE) +
+  labs(x = "Median NIG2 of sliding window") +
+  theme(legend.title = element_text(size = 9),
+        legend.text = element_text(size = 8))
+
+fig_moving_relative_sig
+
+# 6. Export
+ggsave(file.path(fig_dir, "fig_moving_relative_empirical_sig.png"), fig_moving_relative_sig,width = 8, height = 9, dpi = 300)
+ggsave(file.path(fig_dir, "fig_moving_relative_empirical_sig.svg"), fig_moving_relative_sig,width = 8, height = 9)
+
+### test----------
+library(dplyr)
 library(ggplot2)
-library(igraph)
-library(ggraph)
+
+# 1. Multiple-testing correction within each edge
+window_tests_sig <- edge_window_tests %>%
+  filter(internal_window) %>%
+  mutate(edge_id = as.character(edge_id),
+         window_idx = as.integer(gsub("[^0-9]", "", as.character(window_id)))) %>%
+  group_by(edge_id) %>%
+  mutate(FDR_empirical_edge = p.adjust(p_empirical, method = "BH"),
+         FDR_logistic_edge = p.adjust(p_logistic, method = "BH", n = 12)) %>%
+  ungroup() %>%
+  mutate(empirical_marker = case_when(
+    FDR_empirical_edge < 0.10 ~ "FDR < 0.10",
+    p_empirical < 0.05 ~ "Nominal p < 0.05",
+    TRUE ~ NA_character_),
+    logistic_marker = case_when(
+      FDR_logistic_edge < 0.10 ~ "FDR < 0.10",
+      p_logistic < 0.05 ~ "Nominal p < 0.05",
+      TRUE ~ NA_character_))
+
+# 2. Summary
+window_tests_sig %>%
+  summarise(
+    empirical_nominal = sum(p_empirical < 0.05, na.rm = TRUE),
+    empirical_FDR010 = sum(FDR_empirical_edge < 0.10, na.rm = TRUE),
+    logistic_nominal = sum(p_logistic < 0.05, na.rm = TRUE),
+    logistic_FDR010 = sum(FDR_logistic_edge < 0.10, na.rm = TRUE),
+    logistic_unavailable = sum(is.na(p_logistic)) )
+
+# 3. Define x positions with small gaps around endpoint windows
+window_positions <- window_labels %>%
+  mutate(window_idx = as.integer(gsub("[^0-9]", "", as.character(window_id))),
+         x_plot = window_idx + case_when(window_idx == 1 ~ 0, window_idx == 14 ~ 0.8, TRUE ~ 0.4)) %>%
+  arrange(window_idx)
+
+# 4. Join annotations with existing heatmap data
+moving_plot_tests <- moving_plot_sig %>%
+  select(-any_of(c("p_empirical", "FDR_empirical_edge", "sig_marker",
+                   "p_logistic", "FDR_logistic_edge"))) %>%
+  mutate(edge_id = as.character(edge_id),
+    window_idx = as.integer(gsub("[^0-9]", "", as.character(window_id)))) %>%
+  left_join(window_positions %>% select(window_idx, x_plot), by = "window_idx") %>%
+  left_join(window_tests_sig %>% select(edge_id, window_idx, empirical_marker, logistic_marker, p_logistic),
+    by = c("edge_id", "window_idx"))
+
+# Check data matching
+stopifnot(
+  nrow(moving_plot_tests) == nrow(moving_plot_sig),
+  !anyNA(moving_plot_tests$x_plot),
+  sum(!is.na(moving_plot_tests$p_logistic)) ==
+    sum(!is.na(window_tests_sig$p_logistic)))
 
 
-
-# 1. Topology plot function
-
-# outline violin = subsampling distribution
-# points = individual subsampling networks
-# white square = full-data network estimate
-
-plot_topology_summary <- function(char_high, char_low, char_overall,
-                                  fig_dir = NULL,
-                                  file_prefix = "topology",
-                                  group_levels = c("Animal-leaning", "Overall", "Plant-leaning"),
-                                  group_cols = grp_cols_named,
-                                  save_plot = TRUE,
-                                  width = 7,
-                                  height = 6,
-                                  show_median = FALSE){
+# 5. Function for empirical / logistic significance heatmaps
+plot_sliding_window_sig <- function(plot_data, method = c("empirical", "logistic")) {
   
-  metric_labels <- c(density = "Density",
-    mean_degree = "Mean degree",
-    modularity = "Modularity",
-    lcc_size = "LCC size")
+  method <- match.arg(method)
+  marker_col <- paste0(method, "_marker")
   
-  topo_sub <- bind_rows(high = char_high$topology_subsample,
-    overall = char_overall$topology_subsample,
-    low = char_low$topology_subsample,
-    .id = "group"
-  ) %>%
-    mutate(group = dplyr::recode(group, high = "Animal-leaning", overall = "Overall", low = "Plant-leaning"),
-      group = factor(group, levels = group_levels))
+  dat <- plot_data %>%
+    mutate(sig_marker = factor(.data[[marker_col]],
+        levels = c("Nominal p < 0.05", "FDR < 0.10")))
   
-  topo_final <- bind_rows(high = char_high$topology_summary,
-    overall = char_overall$topology_summary,
-    low = char_low$topology_summary,
-    .id = "group" ) %>%
-    mutate(group = dplyr::recode(group, high = "Animal-leaning", overall = "Overall", low = "Plant-leaning"),
-      group = factor(group, levels = group_levels))
-  
-  topo_sub_long <- topo_sub %>%
-    pivot_longer(cols = c(density, mean_degree, modularity, lcc_size), names_to = "metric", values_to = "value") %>%
-    mutate(metric = factor(metric, levels = c("density", "lcc_size", "mean_degree", "modularity")))
-  
-  topo_final_long <- topo_final %>%
-    pivot_longer(cols = c(density, mean_degree, modularity, lcc_size), names_to = "metric", values_to = "value") %>%
-    mutate(metric = factor(metric, levels = c("density", "lcc_size", "mean_degree", "modularity")))
-  
-  p <- ggplot(topo_sub_long, aes(x = group, y = value, color = group)) +
-    geom_violin(width = 0.82, fill = NA, linewidth = 0.75, trim = FALSE) +
-    geom_jitter(width = 0.08, height = 0, size = 2, alpha = 0.6, stroke = 0) +
-    geom_point(data = topo_final_long, aes(x = group, y = value),
-               inherit.aes = FALSE, shape = 22, fill = "white", color = "black",
-               stroke = 0.9, size = 3.2) +
-    facet_wrap(~ metric, scales = "free_y", labeller = labeller(metric = metric_labels)) +
-    scale_color_manual(values = group_cols) +
-    scale_y_continuous(expand = expansion(mult = c(0.05, 0.08))) +
-    labs(x = NULL, y = NULL, color = "Group") +
-    theme_classic(base_size = 14, base_family = "sans") +
+  ggplot(dat, aes(x = x_plot,y = edge_label,fill = positive_stability_relative)) +
+    geom_tile(width = 0.98, height = 0.98, color = "grey90", linewidth = 0.25) +
+    geom_point(data = filter(dat, !is.na(sig_marker)),
+      aes(x = x_plot, y = edge_label, shape = sig_marker),
+      inherit.aes = FALSE, color = "black", size = 1.8, stroke = 0.6) +
+    facet_grid(edge_class_plot ~ ., scales = "free_y", space = "free_y", switch = "y") +
+    scale_x_continuous(
+      breaks = window_positions$x_plot,
+      labels = window_positions$NIG2_label,
+      expand = expansion(add = c(0.5, 0.5))) +
+    scale_y_discrete(expand = expansion(mult = c(0, 0))) +
+    scale_fill_gradient2(low = "#5B8DB8", mid = "#FAFAFA", high = "#D96B5F",
+      midpoint = 0, limits = c(-1, 1), breaks = seq(-1, 1, length.out = 5),
+      name = "Δ selection frequency\nvs. random windows") +
+    scale_shape_manual(values = c("Nominal p < 0.05" = 1, "FDR < 0.10" = 8),
+      name = paste0(ifelse(method == "empirical", "Empirical", "Logistic"),"comparison")) +
+    labs(x = "Median NIG2 of sliding window", y = NULL) +
+    guides(shape = guide_legend(order = 1, override.aes = list(size = 2.5)),
+           fill = guide_colorbar(order = 2)) +
+    theme_classic(base_size = 10, base_family = "sans") +
     theme(
-      legend.position = "right",
       strip.background = element_blank(),
-      strip.text = element_text(face = "plain", size = 13),
-      axis.text.x = element_blank(),
-      axis.ticks.x = element_blank(),
-      axis.line.x = element_line(color = "black", linewidth = 0.45),
-      axis.line.y = element_line(color = "black", linewidth = 0.45),
-      axis.ticks.y = element_line(color = "black", linewidth = 0.35),
-      legend.title = element_text(size = 13),
-      legend.text = element_text(size = 12),
-      panel.spacing = unit(1.0, "lines"),
-      plot.margin = margin(8, 8, 8, 8)
-    )
-  
-  if(show_median){
-    p <- p + stat_summary(fun = median, geom = "crossbar", width = 0.28, linewidth = 0.35, color = "black")
-  }
-  
-  if(save_plot && !is.null(fig_dir)){
-    ggsave(file.path(fig_dir, paste0(file_prefix, ".png")), p, width = width, height = height, dpi = 300, bg = "white")
-    ggsave(file.path(fig_dir, paste0(file_prefix, ".svg")), p, width = width, height = height)
-  }
-  
-  if (interactive()) print(p)
-  
-  return(list(plot = p, topo_sub = topo_sub, topo_final = topo_final,
-              topo_sub_long = topo_sub_long, topo_final_long = topo_final_long))
+      strip.placement = "outside",
+      strip.text.y.left = element_text(face = "bold", angle = 90, size = 9),
+      axis.title.x = element_text(size = 10, margin = margin(t = 8)),
+      axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, size = 8),
+      axis.text.y = element_text(size = 7.2, margin = margin(r = 1.5)),
+      axis.ticks.y = element_blank(),
+      axis.line.y = element_blank(),
+      panel.spacing = unit(0.8, "lines"),
+      panel.grid = element_blank(),
+      legend.title = element_text(size = 9),
+      legend.text = element_text(size = 8),
+      legend.key.height = unit(1.5, "cm"))
+}
+## end ----
 
+# 6. Empirical comparison
+fig_sliding_empirical <- plot_sliding_window_sig(moving_plot_tests, method = "empirical")
+
+# 7. Logistic comparison
+fig_sliding_logistic <- plot_sliding_window_sig(moving_plot_tests, method = "logistic")
+
+fig_sliding_empirical
+fig_sliding_logistic
+
+# 8. Export
+ggsave(file.path(fig_dir, "fig_sliding_empirical_gap.png"), fig_sliding_empirical, width = 8.5, height = 9, dpi = 300)
+ggsave(file.path(fig_dir, "fig_sliding_empirical_gap.svg"), fig_sliding_empirical, width = 8.5, height = 9)
+
+ggsave(file.path(fig_dir, "fig_sliding_logistic_gap.png"), fig_sliding_logistic, width = 8.5, height = 9, dpi = 300)
+ggsave(file.path(fig_dir, "fig_sliding_logistic_gap.svg"), fig_sliding_logistic, width = 8.5, height = 9)
+
+
+
+fig_sliding_logistic_NA <- fig_sliding_logistic +
+  geom_point(data = moving_plot_tests %>%
+      filter(window_idx %in% 2:13, is.na(p_logistic)),
+    aes(x = x_plot, y = edge_label),
+    inherit.aes = FALSE,shape = 4,size = 0.9, stroke = 0.35,color = "grey45")
+
+fig_sliding_logistic_NA
+
+ggsave(file.path(fig_dir, "fig_sliding_logistic_NA.png"), fig_sliding_logistic_NA, width = 8.5, height = 9, dpi =300)
+
+fig_delta_p <- edge_window_tests_new %>%
+  mutate(abs_delta = abs(delta_frequency), neglog10_p = -log10(p_empirical)) %>%
+  ggplot(aes(x = abs_delta, y = neglog10_p)) +
+  geom_point(alpha = 0.5, size = 1.5) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed") +
+  labs(x = "Absolute selection-frequency deviation",
+       y = expression(-log[10]("Empirical p"))) +
+  theme_classic(base_size = 11)
+
+fig_delta_p
+ggsave(file.path(fig_dir, "fig_delta_p.png"),fig_delta_p, width = 5, height = 5, dpi =300)
+
+library(dplyr)
+library(purrr)
+
+# Refit exploratory logistic comparison with continuity correction
+logistic_corrected <- function(f_obs, f_null, n_subsamples = 50) {
+  
+  if (length(f_null) < 2 || anyNA(f_null) ||
+      !is.finite(sd(f_null)) || sd(f_null) == 0) return(NA_real_)
+  
+  frequencies <- c(f_null, f_obs)
+  selected <- round(frequencies * n_subsamples)
+  
+  dat <- tibble(group = factor(c(rep("Random", length(f_null)), "Observed"), levels = c("Random", "Observed")),
+    f_adjusted = (selected + 0.5) / (n_subsamples + 1),
+    n_adjusted = n_subsamples + 1)
+  
+  fit <- tryCatch(suppressWarnings(
+      glm(f_adjusted ~ group, weights = n_adjusted, family = quasibinomial(link = "logit"), data = dat)),
+    error = function(e) NULL)
+  
+  if (is.null(fit) || !fit$converged) return(NA_real_)
+  
+  cf <- summary(fit)$coefficients
+  if (!"groupObserved" %in% rownames(cf)) return(NA_real_)
+  
+  p <- cf["groupObserved", ncol(cf)]
+  if (is.finite(p)) p else NA_real_
 }
 
+# Recalculate across 12 internal sliding windows
+logistic_corrected_results <- edge_window_tests_new %>%
+  mutate(p_logistic_corrected = map2_dbl(f_obs, edge_id,~ logistic_corrected(.x, null_by_edge[[as.character(.y)]]))) %>%
+  group_by(edge_id) %>%
+  mutate(FDR_logistic_corrected = p.adjust(p_logistic_corrected, method = "BH", n = 12)) %>%
+  ungroup()
 
-# end ----------------------------
+# Summary
+logistic_corrected_results %>%
+  summarise(
+    n_comparisons = n(),
+    n_tested = sum(!is.na(p_logistic_corrected)),
+    n_unavailable = sum(is.na(p_logistic_corrected)),
+    nominal_p05 = sum(p_logistic_corrected < 0.05, na.rm = TRUE),
+    FDR_010 = sum(FDR_logistic_corrected < 0.10, na.rm = TRUE),
+    n_edges_FDR010 = n_distinct(edge_id[which(FDR_logistic_corrected < 0.10)]  ))
 
+# Updated logistic markers: nominal p < 0.05 and within-edge FDR < 0.10
+logistic_sig_data <- logistic_corrected_results %>%
+  mutate(logistic_marker = case_when(
+    FDR_logistic_corrected < 0.10 ~ "FDR < 0.10",
+    p_logistic_corrected < 0.05 ~ "Nominal p < 0.05",
+    TRUE ~ NA_character_)) %>%
+  select(edge_id, window_idx, p_logistic_corrected,FDR_logistic_corrected, logistic_marker)
 
-plot_rewiring_linear <- function(char_high, char_low,  fig_dir = NULL, file_prefix = "rewiring_linear",
-                                 stable_cutoff = 0.90,  absent_cutoff = 0.10,  keep_lcc = TRUE,
-                                 node_size = 2.8,  x_spacing = 0.12, 
-                                 arc_height = 0.30, arc_points = 80,
-                                 y_upper = 0.75, edge_alpha = 0.45, edge_linewidth = 0.50, 
-                                 label_size = 2.8, label_angle = 60, label_x_nudge = 0, label_y = -0.04,
-                                 node_y = 0, label_hjust = 1,  label_vjust = 0.5, bold_nodes = NULL,
-                                 edge_cols = c(high_specific = "#d95f02", low_specific = "#1b9e77", shared_stable = "grey75"),
-                                 # node_role_cols = c(rewiring_involved = "#4D4D4D", shared_only = "#D9D9D9"),
-                                 node_role_cols = c(rewiring_involved = "white", shared_only = "grey50"),
-                                 save_plot = TRUE, width = 12, height = 5){
-  
-  library(dplyr)
-  library(tidyr)
-  library(igraph)
-  library(ggplot2)
-  
-  ## check color vectors
-  required_edge_cols <- c("high_specific", "low_specific", "shared_stable")
-  required_node_cols <- c("rewiring_involved", "shared_only")
-  
-  if(length(edge_cols) == 0 || !all(required_edge_cols %in% names(edge_cols))){
-    stop("edge_cols must be a named vector with names: high_specific, low_specific, shared_stable")
-  }
-  
-  if(length(node_role_cols) == 0 || !all(required_node_cols %in% names(node_role_cols))){
-    stop("node_role_cols must be a named vector with names: rewiring_involved, shared_only")
-  }
-  
-  ## helper: create semicircle arcs
-  make_semicircle_edges <- function(edge_df, layout_df, arc_height = 0.30, n_points = 80){
-    
-    node_xy <- layout_df %>%
-      dplyr::select(name, x, y)
-    
-    edge_df %>%
-      left_join(node_xy, by = c("from" = "name")) %>%
-      rename(x_from = x, y_from = y) %>%
-      left_join(node_xy, by = c("to" = "name")) %>%
-      rename(x_to = x, y_to = y) %>%
-      mutate(edge_id = row_number()) %>%
-      group_by(edge_id) %>%
-      group_modify(~ {
-        x1 <- .x$x_from[1]
-        x2 <- .x$x_to[1]
-        
-        center <- (x1 + x2) / 2
-        radius <- abs(x2 - x1) / 2
-        
-        theta <- seq(pi, 0, length.out = n_points)
-        
-        arc_xy <- tibble(
-          x = center + radius * cos(theta),
-          y = radius * arc_height * sin(theta)
-        )
-        
-        arc_meta <- .x[rep(1, n_points), c(
-          "edge_class",
-          "stability_max",
-          "mean_weight_max"
-        )]
-        
-        bind_cols(arc_xy, arc_meta)
-      }) %>%
-      ungroup()
-  }
-  
-  ## merge edge stability tables
-  edge_high <- char_high$edge_stability %>%
-    rename(freq_high = freq,
-           stability_high = stability,
-           mean_weight_high = mean_weight,
-           sd_weight_high = sd_weight)
-  
-  edge_low <- char_low$edge_stability %>%
-    rename(freq_low = freq,
-           stability_low = stability,
-           mean_weight_low = mean_weight,
-           sd_weight_low = sd_weight )
-  
-  edge_compare <- full_join(edge_high, edge_low, by = c("from", "to")) %>%
-    mutate(across(starts_with("freq"), ~ replace_na(., 0)),
-           across(starts_with("stability"), ~ replace_na(., 0)),
-           across(starts_with("mean_weight"), ~ replace_na(., 0)),
-           across(starts_with("sd_weight"), ~ replace_na(., 0))
-    ) %>%
-    mutate(edge_class = case_when(
-      stability_high >= stable_cutoff & stability_low <= absent_cutoff ~ "high_specific",
-      stability_low >= stable_cutoff & stability_high <= absent_cutoff ~ "low_specific",
-      stability_high >= stable_cutoff & stability_low >= stable_cutoff ~ "shared_stable",
-      TRUE ~ "intermediate" ),
-      stability_max = pmax(stability_high, stability_low),
-      mean_weight_max = pmax(mean_weight_high, mean_weight_low)
-    ) %>%
-    relocate(from, to)
-  
-  ## keep displayed core edges
-  edge_core <- edge_compare %>%
-    filter(edge_class != "intermediate") %>%
-    relocate(from, to) %>%
-    mutate(edge_class = factor(
-      edge_class,
-      levels = c("high_specific","shared_stable", "low_specific"))   )
-  
-  if(nrow(edge_core) == 0){
-    stop("No core rewiring edges found. Try lowering stable_cutoff or increasing absent_cutoff.")
-  }
-  
-  ## build graph and optionally keep LCC
-  g_rewire <- graph_from_data_frame(
-    edge_core %>% dplyr::select(from, to, everything()),
-    directed = FALSE
-  )
-  
-  if(keep_lcc){
-    comp <- components(g_rewire)
-    largest_comp <- which.max(comp$csize)
-    
-    g_plot <- induced_subgraph(
-      g_rewire,
-      vids = V(g_rewire)[comp$membership == largest_comp]
-    )
-  } else {
-    g_plot <- g_rewire
-  }
-  
-  displayed_nodes <- V(g_plot)$name
-  
-  edge_core_plot <- edge_core %>%
-    filter(from %in% displayed_nodes, to %in% displayed_nodes)
-  
-  ## node role in displayed core edges
-  node_role <- edge_core_plot %>%
-    pivot_longer(
-      cols = c(from, to),
-      names_to = "edge_end",
-      values_to = "node"
-    ) %>%
-    group_by(node) %>%
-    summarise(
-      n_rewiring_edges = sum(edge_class %in% c("high_specific", "low_specific")),
-      n_shared_edges = sum(edge_class == "shared_stable"),
-      stable_edge_degree = n(),
-      .groups = "drop"
-    ) %>%
-    mutate(
-      node_role = case_when(
-        n_rewiring_edges > 0 ~ "rewiring_involved",
-        n_shared_edges > 0 ~ "shared_only",
-        TRUE ~ "other"
-      )
-    )
-  
-  ## dominant edge class is used only for ordering
-  node_class <- edge_core_plot %>%
-    pivot_longer( cols = c(from, to),  names_to = "edge_end",  values_to = "node" ) %>%
-    count(node, edge_class) %>%
-    group_by(node) %>%
-    slice_max(n, n = 1, with_ties = FALSE) %>%
-    ungroup()
-  
-  ## node eigenvector centrality, used for ordering only
-  node_high <- char_high$centrality_summary %>%
-    dplyr::select(node, mean_eigenvector) %>%
-    rename(eigen_high = mean_eigenvector)
-  
-  node_low <- char_low$centrality_summary %>%
-    dplyr::select(node, mean_eigenvector) %>%
-    rename(eigen_low = mean_eigenvector)
-  
-  node_plot <- full_join(node_high, node_low, by = "node") %>%
-    mutate(
-      eigen_mean = case_when(
-        !is.na(eigen_high) & !is.na(eigen_low) ~ (eigen_high + eigen_low) / 2,
-        !is.na(eigen_high) ~ eigen_high,
-        !is.na(eigen_low) ~ eigen_low,
-        TRUE ~ NA_real_
-      )
-    )
-  
-  ## node metadata
-  node_meta <- node_class %>%
-    left_join(node_role, by = "node") %>%
-    left_join(node_plot, by = "node") %>%
-    filter(node %in% displayed_nodes) %>%
-    mutate(
-      edge_priority = case_when(
-        edge_class == "high_specific" ~ 3,
-        edge_class == "low_specific" ~ 2,
-        edge_class == "shared_stable" ~ 1,
-        TRUE ~ 0
-      ),
-      edge_class = factor(
-        edge_class,
-        # levels = c("low_specific", "shared_stable", "high_specific")
-        levels = c("high_specific", "shared_stable","low_specific")
-      ),
-      node_role = factor(
-        node_role,
-        levels = c("rewiring_involved", "shared_only")
-      )
-    ) %>%
-    group_by(node) %>%
-    slice_max(edge_priority, n = 1, with_ties = FALSE) %>%
-    ungroup()
-  
-  
-  ## linear node ordering
-  ## Order:
-  ## 1. Animal-leaning stable-associated nodes 
-  ## 2. Shared stable-associated nodes
-  ## 3. Plant-leaning stable-associated nodes
-  
-  node_order <- node_meta %>%
-    arrange(edge_class, desc(stable_edge_degree), desc(eigen_mean)) %>%
-    pull(node)
-  
-  layout_nodes <- node_meta %>%
-    slice(match(node_order, node)) %>%
-    mutate(
-      x = (seq_along(node) - 1) * x_spacing,
-      y = node_y,
-      name = node
-    )
-  
-  ## reorder to graph vertex order
-  layout_nodes_graph_order <- layout_nodes %>%
-    slice(match(V(g_plot)$name, node))
-  
-  
-  ## layout table
-  layout_linear <- tibble(
-    name = layout_nodes_graph_order$node,
-    x = layout_nodes_graph_order$x,
-    y = layout_nodes_graph_order$y
-  ) %>%
-    left_join(node_meta, by = c("name" = "node"))
-  
-  ## create semicircle edge coordinates
-  edge_arc_df <- make_semicircle_edges(
-    edge_df = edge_core_plot,
-    layout_df = layout_linear,
-    arc_height = arc_height,
-    n_points = arc_points
-  )
-  
-  ## taxa label positions
-  label_plot <- layout_linear %>%
-    mutate(x_lab = x + label_x_nudge,  y_lab = label_y,
-           fontface = if_else(name %in% bold_nodes, "bold", "plain"))
-  
-  ## colors and labels
-  edge_cols_use <- edge_cols[
-    names(edge_cols) %in% unique(as.character(edge_core_plot$edge_class))
-  ]
-  
-  # edge_labs_use <- c(
-  #   high_specific = "Animal-leaning stable",
-  #   low_specific = "Plant-leaning stable",
-  #   shared_stable = "Shared stable"
-  # )[names(edge_cols_use)]
-  edge_counts <- edge_core_plot %>%
-    count(edge_class) %>%
-    mutate(edge_class = as.character(edge_class))
-  
-  get_n <- function(x){
-    val <- edge_counts$n[edge_counts$edge_class == x]
-    if(length(val) == 0) 0 else val
-  }
-  
-  edge_labs_all <- c(
-    high_specific = paste0("Animal-leaning stable (n = ", get_n("high_specific"), ")"),
-    low_specific = paste0("Plant-leaning stable (n = ", get_n("low_specific"), ")"),
-    shared_stable = paste0("Shared stable (n = ", get_n("shared_stable"), ")")
-  )
-  
-  edge_labs_use <- edge_labs_all[names(edge_cols_use)]
-  # edge_lans_use end
-  
-  node_cols_use <- node_role_cols[
-    names(node_role_cols) %in% unique(as.character(node_meta$node_role))
-  ]
-  
-  node_labs_use <- c(
-    rewiring_involved = "Subgroup-differential",
-    shared_only = "Shared-only"
-  )[names(node_cols_use)]
-  
-  
-  ## plot
-  p <- ggplot() +
-    geom_path(data = edge_arc_df,  aes(x = x, y = y, group = edge_id, color = edge_class),
-              alpha = edge_alpha, linewidth = edge_linewidth, lineend = "round" ) +
-    scale_color_manual(values = edge_cols_use, labels = edge_labs_use,name = "Edge class" ) +
-    geom_point(data = layout_linear,aes(x = x,y = y, fill = node_role ),
-               shape = 21,   size = node_size,    stroke = 0.75,   color = "black"  ) +
-    scale_fill_manual(values = node_cols_use,   labels = node_labs_use,  name = "Node class" ) +
-    geom_text(data = label_plot,  aes(x = x_lab, y = y_lab, label = name,  fontface = fontface),
-              angle = label_angle, hjust = label_hjust, vjust = label_vjust,   color = "grey10",
-              size = label_size, family = "sans",  lineheight = 0.9)+
-    coord_cartesian( ylim = c(label_y - 0.12, y_upper), clip = "off"  ) +
-    theme_void(base_size = 12, base_family = "sans") +
-    theme(legend.position = "right",
-          legend.title = element_text(size = 12),
-          legend.text = element_text(size = 10.5),
-          plot.margin = margin(10, 25, 200, 25)   )
-  
-  
-  ## save
-  if(save_plot && !is.null(fig_dir)){
-    ggsave( file.path(fig_dir, paste0(file_prefix, ".png")), p,  
-            width = width,  height = height,  dpi = 300, bg = "white"   )
-    
-    ggsave( file.path(fig_dir, paste0(file_prefix, ".svg")),  p,
-            width = width,  height = height  )}
-  
-  ## return useful outputs
-  return(list( plot = p,
-               edge_compare = edge_compare,
-               edge_core = edge_core,
-               edge_core_plot = edge_core_plot,
-               edge_arc_df = edge_arc_df,
-               graph = g_plot,
-               node_meta = node_meta,
-               node_role = node_role,
-               layout_linear = layout_linear
-  )
-  )
-}
-# end---------------------------------------------
+moving_plot_logistic <- moving_plot_tests %>%
+  select(-any_of(c("logistic_marker", "p_logistic_corrected",
+                   "FDR_logistic_corrected"))) %>%
+  left_join(logistic_sig_data, by = c("edge_id", "window_idx"))
 
-# 3. Eigenvector forest plot function
+# Check matching
+stopifnot(sum(!is.na(moving_plot_logistic$p_logistic_corrected)) == 876)
 
-plot_eigenvector_forest <- function(char_high, char_low, char_overall,
-                                    edge_core,
-                                    fig_dir = NULL,
-                                    file_prefix = "eigenvector_forest",
-                                    n_top_nodes = 15,
-                                    group_cols = grp_cols_short,
-                                    save_plot = TRUE,
-                                    width = 7,
-                                    height = 7){
-  
-  centrality_compare <- bind_rows(
-    char_high$centrality_all %>% mutate(group = "high"),
-    char_low$centrality_all %>% mutate(group = "low"),
-    char_overall$centrality_all %>% mutate(group = "overall")
-  )
-  
-  top_nodes_tbl <- edge_core %>%
-    dplyr::select(from, to) %>%
-    pivot_longer(cols = c(from, to), names_to = "edge_end", values_to = "node") %>%
-    count(node, name = "rewire_degree", sort = TRUE) %>%
-    slice_head(n = n_top_nodes)
-  
-  top_nodes <- top_nodes_tbl %>% pull(node)
-  
-  node_order_tbl <- centrality_compare %>%
-    filter(node %in% top_nodes) %>%
-    group_by(node) %>%
-    summarise(mean_eigen_across_groups = mean(eigenvector, na.rm = TRUE), .groups = "drop") %>%
-    right_join(top_nodes_tbl, by = "node") %>%
-    mutate(mean_eigen_across_groups = ifelse(is.nan(mean_eigen_across_groups), NA_real_, mean_eigen_across_groups)) %>%
-    arrange(mean_eigen_across_groups, rewire_degree)
-  
-  node_order <- node_order_tbl %>% pull(node)
-  
-  centrality_plot_df <- centrality_compare %>%
-    filter(node %in% top_nodes) %>%
-    mutate(
-      group = factor(group, levels = c("low", "overall", "high")),
-      node = factor(node, levels = node_order)
-    )
-  
-  p <- centrality_plot_df %>%
-    ggplot(aes(x = eigenvector, y = node, color = group)) +
-    geom_hline(yintercept = seq_along(node_order), color = "grey92", linewidth = 0.4) +
-    stat_summary(fun.data = mean_sdl, fun.args = list(mult = 1), geom = "linerange",
-                 linewidth = 1.1, position = position_dodge(width = 0.55), alpha = 0.7) +
-    stat_summary(fun = mean, geom = "point", size = 3, position = position_dodge(width = 0.55)) +
-    scale_color_manual(
-      values = group_cols,
-      labels = c(low = "Plant-leaning", overall = "Overall", high = "Animal-leaning"),
-      name = "Group"
-    ) +
-    scale_x_continuous(breaks = seq(0, 1, by = 0.2), labels = scales::number_format(accuracy = 0.1)) +
-    coord_cartesian(xlim = c(-0.05, 1.05)) +
-    labs(x = "Eigenvector centrality", y = NULL) +
-    theme_classic(base_size = 12, base_family = "sans") +
-    theme(
-      legend.position = "right",
-      panel.grid.major.y = element_blank(),
-      panel.grid.minor = element_blank(),
-      axis.text.y = element_text(color = "black", face = "bold"),
-      axis.text.x = element_text(color = "black"),
-      axis.title.x = element_text(color = "black")
-    )
-  
-  if(save_plot && !is.null(fig_dir)){
-    ggsave(file.path(fig_dir, paste0(file_prefix, ".png")), p, width = width, height = height, dpi = 300, bg = "white")
-    ggsave(file.path(fig_dir, paste0(file_prefix, ".svg")), p, width = width, height = height)
-  }
-  
-  return(list(plot = p, top_nodes = top_nodes, node_order = node_order, centrality_plot_df = centrality_plot_df))
-}
-# end ----------------
+# Updated logistic heatmap
+fig_sliding_logistic_corrected <- plot_sliding_window_sig(moving_plot_logistic, method = "logistic")
+
+fig_sliding_logistic_corrected
+
+ggsave(file.path(fig_dir, "fig_sliding_logistic_corrected.png"), fig_sliding_logistic_corrected, width = 8.5, height = 9, dpi =300)
+
+ggsave(file.path(fig_dir, "fig_sliding_logistic_corrected.svg"), fig_sliding_logistic_corrected, width = 8.5, height = 9)
+
+test_agreement <- logistic_corrected_results %>%
+  mutate(empirical_sig = p_empirical < 0.05,  
+         logistic_sig = p_logistic_corrected < 0.05)
+
+# Overlap of nominal results
+test_agreement %>%
+  count(empirical_sig, logistic_sig)
+
+# Examine logistic-significant comparisons
+test_agreement %>%
+  filter(logistic_sig) %>%
+  select(edge_id, window, f_obs, null_mean, delta_frequency,
+         p_empirical, p_logistic_corrected,
+         FDR_empirical_edge, FDR_logistic_corrected) %>%
+  arrange(p_logistic_corrected)
 
 
-## .---- visulization---------------
 
+## 9.2 --- diet -----------
 
-### topology -------------
-vis_th005_topology <- plot_topology_summary(
-  char_high = char_high_microbe_th005,
-  char_low = char_low_microbe_th005,
-  char_overall = char_all_microbe_th005,
-  fig_dir = fig_dir,
-  width = 6,
-  height = 4,
-  save_plot = TRUE)
+# Random dietary-group reference
+diet_sizes <- c(Vegan = 34L, Vegetarian = 35L, Omnivore = 35L)
+candidate_ids <- unique(as.character(diet_stability_73$edge_id))
 
-print(vis_th005_topology$plot)
-
-### edge stability -------------
-centrality_compare_th005 <- bind_rows(char_high_microbe_th005$centrality_all %>%   mutate(group = "high"),
-                                      char_low_microbe_th005$centrality_all %>% mutate(group = "low"),
-                                      char_all_microbe_th005$centrality_all %>% mutate(group = "overall"))
-
-## group colors
-grp_cols <- c(low = "#99d594",overall = "grey65", high = "#fc8d59")
-
-
-## edge stability tables
-edge_high_th005 <- char_high_microbe_th005$edge_stability %>%
-  rename(freq_high = freq,
-    stability_high = stability,
-    mean_weight_high = mean_weight,
-    sd_weight_high = sd_weight)
-
-edge_low_th005 <- char_low_microbe_th005$edge_stability %>%
-  rename(freq_low = freq,
-    stability_low = stability,
-    mean_weight_low = mean_weight,
-    sd_weight_low = sd_weight )
-
-## merge edge tables
-edge_compare_th005 <- full_join(edge_high_th005,  edge_low_th005,  by = c("from", "to")) %>%
-  mutate(across(starts_with("freq"), ~ replace_na(., 0)),
-    across(starts_with("stability"), ~ replace_na(., 0)),
-    across(starts_with("mean_weight"), ~ replace_na(., 0)),
-    across(starts_with("sd_weight"), ~ replace_na(., 0))) %>%
-  mutate( edge_class = case_when(
-      stability_high >= 0.90 & stability_low <= 0.10 ~ "high_specific",
-      stability_low >= 0.90 & stability_high <= 0.10 ~ "low_specific",
-      stability_high >= 0.90 & stability_low >= 0.90 ~ "shared_stable",
-      TRUE ~ "intermediate"),
-    stability_max = pmax(stability_high, stability_low),
-    mean_weight_max = pmax(mean_weight_high, mean_weight_low) ) %>%
-  relocate(from, to)
-
-table(edge_compare_th005$edge_class)
-# high_specific  intermediate  low_specific shared_stable 
-# 49          1794            35            32 
-
-## keep only core rewiring edges
-edge_core_th005 <- edge_compare_th005 %>%
-  filter(edge_class != "intermediate") %>%
-  relocate(from, to)
-
-table(edge_core_th005$edge_class)
-# high_specific  low_specific shared_stable 
-# 49            35            32 
-
-## top rewired taxa based on both edge endpoints
-## 2026.6.5 remove the shared-stable 
-# Taxa labels indicate the 15 taxa most frequently involved in subgroup-differential stable edges.
-top_nodes_tbl_th005 <- edge_core_th005 %>%
-  filter(edge_class %in% c("high_specific", "low_specific")) %>%
-  dplyr::select(from, to) %>%
-  pivot_longer(cols = c(from, to), names_to = "edge_end", values_to = "node") %>%
-  count(node, name = "rewire_degree", sort = TRUE) %>%
-  slice_head(n = 15)
-
-
-top_nodes_th005 <- top_nodes_tbl_th005 %>%
-  pull(node)
-top_nodes_th005
-# [1] "Alistipes"                                 "Anaerovoracaceae_Family_XIII_UCG-001"      "Christensenellaceae_R-7_group"            
-# [4] "Colidextribacter"                          "Ruminococcaceae_g_un"                      "Oscillospiraceae_NK4A214_group"           
-# [7] "Anaerostipes"                              "Anaerovoracaceae_Family_XIII_AD3011_group" "Gastranaerophilales_f_un"                 
-# [10] "Intestinimonas"                            "Oscillospira"                              "Oscillospiraceae_UCG-002"                 
-# [13] "Akkermansia"                               "Bacilli_RF39_f_un"                         "Clostridium_sensu_stricto_1" 
-
-
-rewire_linear_th005 <- plot_rewiring_linear(
-  char_high = char_high_microbe_th005,
-  char_low = char_low_microbe_th005,
-  bold_nodes = top_nodes_th005,
-  fig_dir = fig_dir,
-  file_prefix = "p_rewire_linear_th005",
-  stable_cutoff = 0.90,
-  absent_cutoff = 0.10,
-  keep_lcc = TRUE,
-  node_size = 2.8,
-  x_spacing = 0.12,
-  arc_height = 0.12,
-  y_upper = 0.75,
-  edge_alpha = 0.45,
-  edge_linewidth = 0.50,
-  label_angle = 90,
-  label_hjust = 1,
-  label_vjust = 0.5,
-  label_y = -0.03,
-  width = 12,
-  height = 6,
-  save_plot = TRUE
+stopifnot(
+  sum(diet_sizes) == nrow(gen_network),
+  nrow(gen_network) == nrow(covar_df),
+  length(candidate_ids) == 73
 )
 
-rewire_linear_th005$plot
+# Generate one random three-group partition
+random_diet_ids <- function() {
+  labels <- sample(rep(names(diet_sizes), times = diet_sizes))
+  split(seq_along(labels), factor(labels, levels = names(diet_sizes)))
+}
+## end ----
 
 
-### eigenvector -------------
-## order nodes by mean eigenvector across all three groups
-node_order_tbl_th005 <- centrality_compare_th005 %>%
-  filter(node %in% top_nodes_th005) %>%
-  group_by(node) %>%
-  summarise(mean_eigen_across_groups = mean(eigenvector, na.rm = TRUE),
-    .groups = "drop") %>%
-  right_join(top_nodes_tbl_th005, by = "node") %>%
-  mutate( mean_eigen_across_groups = ifelse(
-      is.nan(mean_eigen_across_groups),
-      NA_real_,
-      mean_eigen_across_groups) ) %>%
-  arrange(mean_eigen_across_groups, rewire_degree)
+# Test the grouping procedure
+set.seed(10010)
+test_ids <- random_diet_ids()
+vapply(test_ids, length, integer(1))
 
-node_order_th005 <- node_order_tbl_th005 %>%
-  pull(node)
 
-## checks
-length(top_nodes_th005)
-length(node_order_th005)
-setdiff(top_nodes_th005, node_order_th005)
+# One random split
+ids_random <- random_diet_ids()
 
-## prepare plotting data
-centrality_plot_df_th005 <- centrality_compare_th005 %>%
-  filter(node %in% top_nodes_th005) %>%
-  mutate(group = factor(group,
-      levels = c( "high", "overall", "low") # legend
-      # levels = c( "low", "overall", "high")
-    ),
-    node = factor(node, levels = node_order_th005 ))
+random_diet_fits <- lapply(ids_random, function(ids) {
+  network_edge_stability(
+    genus_data = gen_network[ids, , drop = FALSE],
+    metadata = covar_df[ids, covars_diet, drop = FALSE],
+    lambda = stars_all$lambda,
+    n_subsamples = 50,
+    subsample_ratio = 0.8,
+    edge_cutoff = 0,
+    edge_mode = "all",
+    seed = 10010)
+})
 
-## group colors
-grp_cols <- c(high = "#fc8d59", overall = "grey65", low = "#99d594")
+saveRDS(random_diet_fits, file.path(data_tmp_dir, "random_diet_fits.rds"))
+random_diet_fits <- readRDS(file.path(data_tmp_dir, "random_diet_fits.rds"))
 
-## mean ± SD across subsampling
-p_eigen_th005 <- centrality_plot_df_th005 %>%
-  ggplot( aes(x = eigenvector,  y = node,  color = group  )  ) +
-  ## horizontal guide lines
-  geom_hline(    yintercept = seq_along(node_order_th005),
-    color = "grey92",
-    linewidth = 0.4 ) +
-  ## SD horizontal bar
-  stat_summary( fun.data = mean_sdl, fun.args = list(mult = 1), geom = "linerange",
-    linewidth = 1.1, position = position_dodge(width = 0.55), alpha = 0.7 ) +
-  ## mean point
-  stat_summary( fun = mean,  geom = "point",size = 3,  
-                position = position_dodge(width = 0.55) ) +
-  scale_color_manual( values = grp_cols,
-    labels = c(high = "Animal-leaning", overall = "Overall",low = "Plant-leaning"),
-    name = "NIG2 subset") +
-  scale_x_continuous( breaks = seq(0, 1, by = 0.5),
-    labels = scales::number_format(accuracy = 0.1)) +
-  coord_cartesian(xlim = c(-0.05, 1.05)) +
-  labs(x = "Eigenvector centrality",
-    y = NULL) +
-  theme_classic(base_size = 12, base_family = "sans") +
-  theme(
-    legend.position = "right",
-    panel.grid.major.y = element_blank(),
-    panel.grid.minor = element_blank(),
-    axis.text.y = element_text(color = "black", face = "bold"),
-    axis.text.x = element_text(color = "black"),
-    axis.title.x = element_text(color = "black")
+
+
+# 2026.11.23
+
+# with Function 14
+
+## null distribution
+RhpcBLASctl::blas_set_num_threads(1)
+RhpcBLASctl::omp_set_num_threads(1)
+
+diet_subset_test <- run_random_diet_subset_null(
+  genus_data = gen_network,
+  metadata = covar_df,
+  covariates = covars_diet,
+  candidate_edges = candidate_ids,
+  lambda = stars_all$lambda,
+  subset_sizes = c(34L, 35L),
+  n_iter = 2,
+  n_subsamples = 2,
+  seed_subset = 10020,
+  seed_stability = 10010,
+  ncores = 4
+)
+
+dim(diet_subset_test$null_stability)
+
+## FORMAL RUN
+RhpcBLASctl::blas_set_num_threads(1)
+RhpcBLASctl::omp_set_num_threads(1)
+
+tp0 <- proc.time()
+
+random_diet_subset_null <- run_random_diet_subset_null(
+  genus_data = gen_network,
+  metadata = covar_df,
+  covariates = covars_diet,
+  candidate_edges = candidate_ids,
+  lambda = stars_all$lambda,
+  subset_sizes = c(34L, 35L),
+  n_iter = 500,
+  n_subsamples = 50,
+  subsample_ratio = 0.8,
+  edge_cutoff = 0,
+  seed_subset = 10020,
+  seed_stability = 10010,
+  ncores = 15
+)
+
+tp1 <- proc.time()
+tp1 - tp0
+# user    system   elapsed 
+# 99423.460   404.207  8983.156 
+
+diet_null_stability <- random_diet_subset_null$null_stability
+
+dim(diet_null_stability)
+
+diet_null_stability %>%
+  count(subset_size)
+
+saveRDS(random_diet_subset_null, file.path(data_tmp_dir, "network_random_diet_subsets_n34_n35_500.rds"))
+random_diet_subset_null <- readRDS(file.path(data_tmp_dir, "network_random_diet_subsets_n34_n35_500.rds"))
+
+
+# calculation of empirical p
+library(dplyr)
+library(purrr)
+
+# 1. Summarize sample-size-matched null distributions
+diet_null_summary <- diet_null_stability %>%
+  group_by(edge_id, subset_size) %>%
+  summarise(
+    null_mean = mean(positive_stability),
+    null_sd = sd(positive_stability),
+    null_dist = list(positive_stability),
+    .groups = "drop"
   )
 
-p_eigen_th005
+# 2. Prepare observed dietary-group frequencies
+diet_sizes <- c(Vegan = 34L, Vegetarian = 35L, Omnivore = 35L)
 
-ggsave(file.path(fig_dir, "p_eigen_th005.png"), p_eigen_th005, width = 7, height = 4.5,  dpi = 300)
-ggsave(file.path(fig_dir, "p_eigen_th005.svg"), p_eigen_th005, width = 7, height = 4.5)
+obs_diet <- diet_stability_73 %>%
+  transmute(
+    edge_id = as.character(edge_id),
+    Diet = as.character(Diet),
+    subset_size = unname(diet_sizes[Diet]), # 根据 Diet 取 样本量
+    f_obs = positive_stability
+  )
 
-ggsave(file.path(fig_dir, "p_eigen_th005_legend.svg"), p_eigen_th005, width = 7, height = 7)
+# 3. Match observed frequencies to null distributions
+diet_random_tests <- obs_diet %>%
+  left_join(diet_null_summary, by = c("edge_id", "subset_size"))
 
+diet_random_tests %>%
+  count(Diet, subset_size)
 
-
-### prev and abund-------------
-
-library(tidyverse)
-library(rstatix)
-
-
-# input 
-gen_abund <- readRDS(file.path(data_dir, "input/gen_abund.rds"))
-
-gen_abund_rel <- gen_abund %>% 
-  sweep(1, rowSums(.), "/")
-
-grp_cols_named <- c("Animal-leaning" = "#fc8d59", "Overall" = "grey65",  "Plant-leaning" = "#99d594")
-
-# high Nutr_PC2 = Animal-leaning
-meta_group <- metadata_reps_pca %>%
-  mutate(Nutr_PC2_grp = if_else(Nutr_PC2 >= median(Nutr_PC2, na.rm = TRUE), "high", "low")) %>%
-  dplyr::select(Nutr_PC2_grp, everything())
-
-id_high <- meta_group %>%
-  rownames_to_column("sample_id") %>% 
-  filter(Nutr_PC2_grp == "high") %>%
-  pull(sample_id)
-
-id_low <- meta_group %>%
-  rownames_to_column("sample_id") %>% 
-  filter(Nutr_PC2_grp == "low") %>%
-  pull(sample_id)
-
-
-# rarefied count table for prevalence
-count_df <- gen_abund %>%
-  as.data.frame() %>%
-  rownames_to_column("sample_id") %>%
-  as_tibble()
-
-# relative abundance table for abundance 
-rel_df <- gen_abund_rel %>%
-  as.data.frame() %>%
-  rownames_to_column("sample_id") %>%
-  as_tibble()
-
-count_long <- count_df %>%
-  select(sample_id, any_of(top_nodes_th005)) %>%
-  pivot_longer(cols = -sample_id, names_to = "taxon", values_to = "count") %>%
-  mutate( Nutr_PC2_grp = case_when(
-      sample_id %in% id_high ~ "Animal-leaning",
-      sample_id %in% id_low ~ "Plant-leaning",
-      TRUE ~ NA_character_),
-    present = count > 0 ) %>%
-  filter(!is.na(Nutr_PC2_grp)) %>%
-  mutate(Nutr_PC2_grp = factor(Nutr_PC2_grp, levels = c("Animal-leaning", "Plant-leaning")),
-    taxon = factor(taxon, levels = node_order_th005))
-
-rel_long <- rel_df %>%
-  select(sample_id, any_of(top_nodes_th005)) %>%
-  pivot_longer(cols = -sample_id, names_to = "taxon", values_to = "rel_abundance") %>%
-  mutate( Nutr_PC2_grp = case_when(
-      sample_id %in% id_high ~ "Animal-leaning",
-      sample_id %in% id_low ~ "Plant-leaning",
-      TRUE ~ NA_character_)) %>%
-  filter(!is.na(Nutr_PC2_grp)) %>%
-  mutate(Nutr_PC2_grp = factor(Nutr_PC2_grp, levels = c("Animal-leaning", "Plant-leaning")),
-    taxon = factor(taxon, levels = node_order_th005))
-
-
-
-count_long_plot <- count_long %>%
-  bind_rows(count_long %>% mutate(Nutr_PC2_grp = "Overall")) %>%
-  mutate(Nutr_PC2_grp = factor(Nutr_PC2_grp, 
-         levels = c("Plant-leaning", "Overall","Animal-leaning") # use this for barplot
-          # levels = c("Animal-leaning", "Overall","Plant-leaning")   # use this for legend
-          ), 
-    taxon = factor(taxon, levels = node_order_th005))
-
-rel_long_plot <- rel_long %>%
-  bind_rows(rel_long %>% mutate(Nutr_PC2_grp = "Overall") ) %>%
-  mutate( Nutr_PC2_grp = factor(Nutr_PC2_grp, levels = c("Plant-leaning", "Overall","Animal-leaning")),
-    taxon = factor(taxon, levels = node_order_th005))
-
-
-prev_summary <- count_long_plot %>%
-  group_by(Nutr_PC2_grp, taxon) %>%
-  summarise(prevalence = mean(present, na.rm = TRUE),
-    n_present = sum(present, na.rm = TRUE),
-    n_total = n(),
+diet_null_stability %>%
+  group_by(subset_size) %>%
+  summarise(
+    n_iterations = n_distinct(iteration),
+    n_edges = n_distinct(edge_id),
+    n_records = n(),
     .groups = "drop")
 
-
-prev_check <- count_long %>%
-  group_by(taxon, Nutr_PC2_grp) %>%
-  summarise(n_present = sum(present, na.rm = TRUE),
-    n_total = n(),
-    prevalence = n_present / n_total,
-    .groups = "drop")
-
-prev_check %>%
-  arrange(taxon, Nutr_PC2_grp)
-
-prev_stat <- count_long %>%
-  mutate(Nutr_PC2_grp = factor(Nutr_PC2_grp, levels = c("Animal-leaning", "Plant-leaning")),
-    present = factor(present, levels = c(FALSE, TRUE))  ) %>%
-  group_by(taxon) %>%
-  summarise(p = fisher.test(table(Nutr_PC2_grp, present))$p.value,
-    .groups = "drop") %>%
-  mutate(p.adj = p.adjust(p, method = "BH"),
-    p_label = case_when(
-      p.adj < 0.001 ~ "***",
-      p.adj < 0.01 ~ "**",
-      p.adj < 0.1 ~ "*",
-      TRUE ~ "" ) )
-
-prev_stat
+diet_random_tests %>%
+  filter(Diet %in% c("Vegetarian", "Omnivore")) %>%
+  group_by(edge_id) %>%
+  summarise(
+    n_null_means = n_distinct(null_mean),
+    .groups = "drop"
+  ) %>%
+  count(n_null_means)
 
 
 
-p_prev <- ggplot(prev_summary, aes(x = prevalence, y = taxon, fill = Nutr_PC2_grp)) +
-  geom_col( position = position_dodge(width = 0.75),
-    width = 0.65, alpha = 0.7 ) +
-  scale_fill_manual(values = grp_cols_named, name = "NIG2 subset") +
-  scale_x_continuous( breaks = c(0, 0.5, 1),
-    labels  = c("0", "0.5", "1"),
-    limits = c(0, 1),
-    expand = expansion(mult = c(0, 0.02)) ) +
-  labs(x = "Prevalence",y = NULL, fill = NULL) +
-  theme_test(base_size = 12, base_family = "sans") +
-  theme(legend.position = "right",
-        axis.text.y = element_text(size = 10, color = "black", face = "bold"),
-        axis.text.x = element_text(size = 10, color = "black")  )
+stopifnot(
+  nrow(diet_random_tests) == 219,
+  !anyNA(diet_random_tests$null_mean),
+  all(lengths(diet_random_tests$null_dist) == 500)
+)
 
-p_prev
-
-
-
-ggsave(file.path(fig_dir, "p_prev.png"), p_prev, width = 6, height = 4.5,  dpi = 300)
-ggsave(file.path(fig_dir, "p_prev.svg"), p_prev, width = 6, height = 4.5)
-
-ggsave(file.path(fig_dir, "p_prev_legend.svg"), p_prev, width = 6, height = 4.5)
-
-
-pseudo_count <- min(rel_long$rel_abundance[rel_long$rel_abundance > 0], na.rm = TRUE) / 2
-
-abund_stat_adj <- rel_long %>%
-  left_join(meta_group %>% rownames_to_column("sample_id") %>%
-      select(sample_id, Female, Age_year, BMI),   by = "sample_id"  ) %>%
-  mutate( log10_rel_abundance = log10(rel_abundance + pseudo_count),
-    Nutr_PC2_grp = relevel(factor(Nutr_PC2_grp), ref = "Plant-leaning")) %>%
-  group_by(taxon) %>%
-  group_modify(~ {
-    fit <- lm(log10_rel_abundance ~ Nutr_PC2_grp + Female + Age_year + BMI, data = .x)
-    broom::tidy(fit)
-  }) %>%
+# 4. Empirical comparisons
+diet_random_tests <- diet_random_tests %>%
+  mutate(
+    delta_random = f_obs - null_mean,
+    p_empirical = map2_dbl(f_obs, null_dist, ~ {
+      mu <- mean(.y)
+      (1 + sum(abs(.y - mu) >= abs(.x - mu) - 1e-12)) /
+        (length(.y) + 1)
+    })
+  ) %>%
+  group_by(edge_id) %>%
+  mutate(FDR_within_edge = p.adjust(p_empirical, method = "BH")) %>%
   ungroup() %>%
-  filter(term == "Nutr_PC2_grpAnimal-leaning") %>%
-  mutate(p.adj = p.adjust(p.value, method = "BH"),
-    p_label = case_when(
-      p.adj < 0.001 ~ "***",
-      p.adj < 0.01 ~ "**",
-      p.adj < 0.1 ~ "*",
-      TRUE ~ "" ) )
+  mutate(
+    FDR_global = p.adjust(p_empirical, method = "BH"),
+    sig_marker = case_when(
+      FDR_within_edge < 0.10 ~ "FDR < 0.10",
+      p_empirical < 0.05 ~ "Nominal p < 0.05",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  select(-null_dist)
 
-rel_long_plot_log <- rel_long_plot %>%
-  mutate(rel_abundance_pct = (rel_abundance + pseudo_count) * 100,
-    log10_rel_abundance_pct = log10(rel_abundance_pct),
-    Nutr_PC2_grp = factor(Nutr_PC2_grp,
-      levels = c("Plant-leaning", "Overall","Animal-leaning") ),
-    taxon = factor(taxon, levels = node_order_th005))
+diet_random_tests %>%
+  summarise(
+    n_comparisons = n(),
+    nominal_p05 = sum(p_empirical < 0.05),
+    within_edge_FDR010 = sum(FDR_within_edge < 0.10),
+    global_FDR010 = sum(FDR_global < 0.10),
+    n_edges_FDR010 = n_distinct(
+      edge_id[which(FDR_within_edge < 0.10)]
+    )
+  )
 
-x_breaks_pct <- c(0.01, 0.1, 1, 10)
-x_min_pct <- min(rel_long_plot_log$rel_abundance_pct, na.rm = TRUE)
-x_max_pct <- max(rel_long_plot_log$rel_abundance_pct, na.rm = TRUE)
+diet_random_tests %>%
+  group_by(Diet) %>%
+  summarise(
+    nominal_p05 = sum(p_empirical < 0.05),
+    FDR_010 = sum(FDR_within_edge < 0.10),
+    mean_delta = mean(delta_random),
+    .groups = "drop"
+  )
 
-x_limits_log <- range(log10(c(x_min_pct, x_max_pct)), na.rm = TRUE)
+library(dplyr)
+library(ggplot2)
 
-abund_label_df <- rel_long_plot_log %>%
-  group_by(taxon) %>%
-  summarise(x_pos = max(log10_rel_abundance_pct, na.rm = TRUE), .groups = "drop") %>%
-  left_join(abund_stat_adj %>% select(taxon, p.adj, p_label),   by = "taxon") %>%
-  filter(p_label != "") %>%
-  mutate(x_pos = x_pos + 0.25,taxon = factor(taxon, levels = node_order_th005))
+# 1. Prepare statistical annotations
+diet_sig_data <- diet_random_tests %>%
+  mutate(
+    edge_id = as.character(edge_id),
+    Diet = as.character(Diet),
+    sig_marker = case_when(
+      FDR_within_edge < 0.10 ~ "Within-edge FDR < 0.10",
+      p_empirical < 0.05 ~ "Nominal p < 0.05",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  select(edge_id, Diet, f_obs, null_mean, delta_random,
+         p_empirical, FDR_within_edge, FDR_global, sig_marker)
 
-p_abund <- ggplot(rel_long_plot_log, 
-                  aes(x = log10_rel_abundance_pct, y = taxon,
-                     color = Nutr_PC2_grp,  fill = Nutr_PC2_grp)) +
-  geom_hline( yintercept = seq_along(node_order_th005), color = "grey92", linewidth = 0.4) +
-  geom_boxplot(position = position_dodge(width = 0.75),
-    width = 0.6, outlier.shape = NA, linewidth = 0.35, alpha = 0.3) +
-  geom_text(
-    data = abund_label_df,
-    aes(x = x_pos, y = taxon, label = p_label),
-    inherit.aes = FALSE,
-    size = 4,
-    color = "black"
-  ) +
-  scale_color_manual(values = grp_cols_named) +
-  scale_fill_manual(values = grp_cols_named) +
-  scale_x_continuous( breaks = log10(x_breaks_pct),
-    labels = x_breaks_pct,
-    limits = c(min(log10(x_breaks_pct)),
-      max(log10(x_breaks_pct)) + 0.4),
-    expand = expansion(mult = c(0.02, 0.02))) +
-  labs( x = "RA (%)", y = NULL, color = NULL,fill = NULL) +
-  theme_test(base_size = 12, base_family = "sans") +
-  theme(legend.position = "right",
-    axis.text.y = element_text(size = 10, color = "black", face = "bold"),
+# 2. Join with the fixed edge-ordering reference
+diet_random_plot <- diet_sig_data %>%
+  left_join(
+    edge_plot_ref %>%
+      mutate(edge_id = as.character(edge_id)),
+    by = "edge_id"
+  ) %>%
+  mutate(Diet = factor(Diet, levels = c("Vegan", "Vegetarian", "Omnivore")))
+
+# 3. QC
+stopifnot(
+  nrow(diet_random_plot) == 219,
+  n_distinct(diet_random_plot$edge_id) == 73,
+  !anyNA(diet_random_plot$edge_label_plot),
+  !anyNA(diet_random_plot$edge_class_plot),
+  !anyNA(diet_random_plot$delta_random),
+  all(table(diet_random_plot$edge_id) == 3),
+  is.factor(diet_random_plot$edge_label_plot),
+  isTRUE(all.equal(diet_random_plot$delta_random,
+                   diet_random_plot$f_obs - diet_random_plot$null_mean))
+)
+
+table(diet_random_plot$Diet, diet_random_plot$sig_marker, useNA = "ifany")
+
+
+
+library(dplyr)
+library(ggplot2)
+
+# 1. Recalculate observed diet-centered stability
+diet_stability_relative <- diet_stability_73 %>%
+  mutate(
+    edge_id = as.character(edge_id),
+    Diet = as.character(Diet),
+    edge_class = as.character(edge_class)
+  ) %>%
+  group_by(edge_id) %>%
+  mutate(
+    mean_diet_stability = mean(positive_stability),
+    relative_stability = positive_stability - mean_diet_stability
+  ) %>%
+  ungroup()
+
+# 2. Construct plotting categories directly from observed data
+diet_plot_base <- diet_stability_relative %>%
+  mutate(
+    edge_class_plot = case_when(
+      grepl("^high", edge_class, ignore.case = TRUE) ~ "High-NIG2-specific",
+      grepl("^low", edge_class, ignore.case = TRUE) ~ "Low-NIG2-specific",
+      TRUE ~ NA_character_
+    ),
+    edge_class_plot = factor(
+      edge_class_plot,
+      levels = c("High-NIG2-specific", "Low-NIG2-specific")
+    ),
+    Diet = factor(Diet, levels = c("Vegan", "Vegetarian", "Omnivore"))
+  )
+
+# 3. Define a deterministic edge ordering
+edge_order <- diet_plot_base %>%
+  distinct(edge_id, edge_class_plot) %>%
+  arrange(edge_class_plot, edge_id) %>%
+  pull(edge_id)
+
+diet_plot_base <- diet_plot_base %>%
+  mutate(edge_label_plot = factor(edge_id, levels = rev(edge_order)))
+
+# 4. QC
+stopifnot(
+  nrow(diet_plot_base) == 219,
+  n_distinct(diet_plot_base$edge_id) == 73,
+  length(edge_order) == 73,
+  !anyNA(diet_plot_base$edge_class_plot),
+  !anyNA(diet_plot_base$edge_label_plot),
+  all(table(diet_plot_base$edge_id) == 3)
+)
+
+table(diet_plot_base$edge_class_plot)
+
+
+## use the same edge order as sliding windows
+
+# 1. Build a fixed edge reference from sliding-window plotting data
+stopifnot(
+  all(c("edge_id", "edge_label", "edge_class_plot") %in%
+        colnames(candidate_moving_positive_plot))
+)
+
+edge_plot_ref <- candidate_moving_positive_plot %>%
+  dplyr::select(edge_id, edge_label, edge_class_plot) %>%
+  distinct()
+
+# 2. Recover the order used by ggplot2
+# Character labels are displayed in sorted order by default
+edge_levels <- if (is.factor(edge_plot_ref$edge_label)) {
+  levels(edge_plot_ref$edge_label)
+} else {
+  sort(unique(edge_plot_ref$edge_label))
+}
+
+class_levels <- if (is.factor(edge_plot_ref$edge_class_plot)) {
+  levels(edge_plot_ref$edge_class_plot)
+} else {
+  sort(unique(edge_plot_ref$edge_class_plot))
+}
+
+# 3. Explicitly define factor levels
+edge_plot_ref <- edge_plot_ref %>%
+  mutate(
+    edge_label_plot = factor(edge_label, levels = edge_levels),
+    edge_class_plot = factor(edge_class_plot, levels = class_levels)
+  ) %>%
+  select(edge_id, edge_label_plot, edge_class_plot)
+
+
+saveRDS(edge_plot_ref,file.path(data_tmp_dir, "network_73_edge_plot_reference.rds"))
+
+# 4. QC
+stopifnot(
+  nrow(edge_plot_ref) == 73,
+  !anyDuplicated(edge_plot_ref$edge_id),
+  !anyNA(edge_plot_ref$edge_label_plot),
+  !anyNA(edge_plot_ref$edge_class_plot),
+  is.factor(edge_plot_ref$edge_label_plot)
+)
+
+table(edge_plot_ref$edge_class_plot)
+
+# 5. Join empirical results with the fixed edge reference
+diet_random_plot <- diet_random_tests %>%
+  mutate(edge_id = as.character(edge_id),  Diet = as.character(Diet)) %>%
+  left_join(edge_plot_ref, by = "edge_id") %>%
+  mutate(Diet = factor(Diet, levels = c("Vegan", "Vegetarian", "Omnivore")),
+         sig_marker = case_when(FDR_within_edge < 0.10 ~ "FDR < 0.10",  
+                                p_empirical < 0.05 ~ "Nominal p < 0.05",
+                                TRUE ~ NA_character_  ))
+
+# 6. QC
+stopifnot(
+  nrow(diet_random_plot) == 219,
+  n_distinct(diet_random_plot$edge_id) == 73,
+  !anyNA(diet_random_plot$edge_label_plot),
+  !anyNA(diet_random_plot$edge_class_plot),
+  !anyNA(diet_random_plot$delta_random),
+  identical(levels(diet_random_plot$edge_label_plot),
+            levels(edge_plot_ref$edge_label_plot)),
+  sum(diet_random_plot$p_empirical < 0.05) == 11,
+  sum(diet_random_plot$FDR_within_edge < 0.10) == 7
+)
+
+# 7. Dietary-group empirical heatmap
+fig_diet_random_sig <- ggplot(diet_random_plot, aes(x = Diet, y = edge_label_plot, fill = delta_random)) +
+  geom_tile(color = "grey90", linewidth = 0.25) +
+  geom_point(data = filter(diet_random_plot, !is.na(sig_marker)),
+             aes(shape = sig_marker),color = "black", size = 1.9, stroke = 0.65) +
+  facet_grid(edge_class_plot ~ ., scales = "free_y",space = "free_y", switch = "y") +
+  scale_fill_gradient2(low = "#4055A4", mid = "#FAFAFA",high = "#C13D72", midpoint = 0,
+    limits = c(-1, 1),breaks = seq(-1, 1, length.out = 5),
+    labels = scales::label_number(accuracy = 0.1),
+    name = "Δ selection frequency\nvs. random subsets") +
+  scale_shape_manual(values = c("Nominal p < 0.05" = 1, "FDR < 0.10" = 8),
+                     name = "Empirical comparison") +
+  scale_x_discrete(limits = c("Vegan", "Vegetarian", "Omnivore")) +
+  scale_y_discrete(labels = function(x) gsub("|||", " – ", x, fixed = TRUE),
+                   expand = expansion(add = 0)) +
+  labs(x = "Dietary group", y = NULL) +
+  guides(shape = guide_legend(order = 1, override.aes = list(size = 2.5)),
+         fill = guide_colorbar(order = 2)) +
+  theme_classic(base_size = 10, base_family = "sans") +
+  theme(
+    strip.background = element_blank(),
+    strip.placement = "outside",
+    strip.text.y.left = element_text(face = "bold", angle = 90, size = 9),
+    axis.title.x = element_text(size = 10, margin = margin(t = 8)),
+    axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, size = 8),
+    axis.text.y = element_text(size = 7, margin = margin(r = 3)),
     axis.ticks.y = element_blank(),
-    axis.text.x = element_text(size = 10,  color = "black") )
+    axis.line.y = element_blank(),
+    panel.spacing = unit(0.8, "lines"),
+    legend.title = element_text(size = 9),
+    legend.text = element_text(size = 8),
+    legend.key.height = unit(1.5, "cm") )
 
-p_abund
+fig_diet_random_sig
+
+ggsave(file.path(fig_dir, "fig_diet_random_sig.png"),fig_diet_random_sig, width = 6.6, height = 9, dpi = 300)
+
+ggsave(file.path(fig_dir, "fig_diet_random_sig.svg"),fig_diet_random_sig, width = 6.6, height = 9)
 
 
 
-ggsave(file.path(fig_dir, "p_abund.png"), p_abund, width = 6, height = 4.5,  dpi = 300)
-ggsave(file.path(fig_dir, "p_abund.svg"), p_abund, width = 6, height = 4.5)
+## 9.2.--- clean----
+## 9.2 Dietary-group edge stability: random-subset comparisons --------
 
-# ggsave(file.path(fig_dir, "p_prev_legend.svg"), p_prev, width = 6, height = 4.5)
+library(dplyr)
+library(purrr)
+library(ggplot2)
+
+
+### 9.2.1 Parameters and candidate edges ---------------------------------
+
+diet_sizes <- c(Vegan = 34L, Vegetarian = 35L, Omnivore = 35L)
+candidate_ids <- unique(as.character(diet_stability_73$edge_id))
+
+stopifnot(
+  sum(diet_sizes) == nrow(gen_network),
+  identical(rownames(gen_network), rownames(covar_df)),
+  length(candidate_ids) == 73
+)
+
+
+### 9.2.2 Sample-size-matched random-subset null --------------------------
+# Vegan: n = 34; vegetarian and omnivore: n = 35.
+# Each subset: 50 × 80% subsampling, pooled StARS lambda.
+# Function 14: run_random_diet_subset_null().
+# Reuse saved results; compute only if the RDS file is absent.
+
+diet_null_file <- file.path(data_tmp_dir, "network_random_diet_subsets_n34_n35_500.rds")
+
+if (!file.exists(diet_null_file)) {
+  RhpcBLASctl::blas_set_num_threads(1)
+  RhpcBLASctl::omp_set_num_threads(1)
+  
+  random_diet_subset_null <- run_random_diet_subset_null(
+    genus_data = gen_network, metadata = covar_df,
+    covariates = covars_diet, candidate_edges = candidate_ids,
+    lambda = stars_all$lambda, subset_sizes = c(34L, 35L),
+    n_iter = 500, n_subsamples = 50, subsample_ratio = 0.8,
+    edge_cutoff = 0, seed_subset = 10020,
+    seed_stability = 10010, ncores = 15
+  )
+  
+  saveRDS(random_diet_subset_null, diet_null_file)
+}
+
+random_diet_subset_null <- readRDS(diet_null_file)
+
+diet_null_stability <- random_diet_subset_null$null_stability %>%
+  mutate(edge_id = as.character(edge_id))
+
+# QC: 500 random subsets × 73 candidate edges for each sample size
+stopifnot(
+  nrow(diet_null_stability) == 500 * 2 * 73,
+  setequal(unique(diet_null_stability$subset_size), c(34L, 35L)),
+  setequal(unique(diet_null_stability$edge_id), candidate_ids),
+  all(table(diet_null_stability$subset_size,
+            diet_null_stability$edge_id) == 500),
+  isTRUE(all.equal(random_diet_subset_null$parameters$lambda,
+                   stars_all$lambda)),
+  random_diet_subset_null$parameters$n_subsamples == 50
+)
+
+
+### 9.2.3 Empirical comparisons and multiple testing ---------------------
+# Compare observed positive-edge selection frequencies with random
+# subsets of matching size, using two-sided null-centered empirical p.
+# BH correction: within each edge (3 tests) and globally (219 tests).
+
+diet_null_summary <- diet_null_stability %>%
+  group_by(edge_id, subset_size) %>%
+  summarise(
+    null_mean = mean(positive_stability),
+    null_dist = list(positive_stability),
+    .groups = "drop"
+  )
+
+diet_random_tests <- diet_stability_73 %>%
+  transmute(
+    edge_id = as.character(edge_id),
+    Diet = as.character(Diet),
+    subset_size = unname(diet_sizes[Diet]),
+    f_obs = positive_stability
+  ) %>%
+  left_join(diet_null_summary, by = c("edge_id", "subset_size"))
+
+# QC: 73 edges × 3 dietary groups, correctly matched null distributions
+stopifnot(
+  nrow(diet_random_tests) == 219,
+  all(table(diet_random_tests$edge_id) == 3),
+  all(diet_random_tests$subset_size ==
+        unname(diet_sizes[diet_random_tests$Diet])),
+  !anyNA(diet_random_tests$null_mean),
+  all(lengths(diet_random_tests$null_dist) == 500)
+)
+
+diet_random_tests <- diet_random_tests %>%
+  mutate(
+    delta_random = f_obs - null_mean,
+    p_empirical = map2_dbl(f_obs, null_dist, ~ {
+      mu <- mean(.y)
+      (1 + sum(abs(.y - mu) >= abs(.x - mu) - 1e-12)) /
+        (length(.y) + 1)
+    })
+  ) %>%
+  group_by(edge_id) %>%
+  mutate(FDR_within_edge = p.adjust(p_empirical, method = "BH")) %>%
+  ungroup() %>%
+  mutate(
+    FDR_global = p.adjust(p_empirical, method = "BH"),
+    sig_marker = case_when(
+      FDR_within_edge < 0.10 ~ "FDR < 0.10",
+      p_empirical < 0.05 ~ "Nominal p < 0.05",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  select(-null_dist)
+
+# Overall and group-specific summaries
+diet_random_tests %>%
+  summarise(
+    n_comparisons = n(),
+    nominal_p05 = sum(p_empirical < 0.05),
+    within_edge_FDR010 = sum(FDR_within_edge < 0.10),
+    global_FDR010 = sum(FDR_global < 0.10),
+    n_edges_FDR010 = n_distinct(edge_id[FDR_within_edge < 0.10])
+  )
+
+diet_random_tests %>%
+  group_by(Diet) %>%
+  summarise(
+    nominal_p05 = sum(p_empirical < 0.05),
+    FDR_010 = sum(FDR_within_edge < 0.10),
+    mean_delta = mean(delta_random),
+    .groups = "drop"
+  )
+
+saveRDS(diet_random_tests,
+        file.path(data_tmp_dir, "network_diet_empirical_tests_219.rds"))
+
+
+### 9.2.4 Shared edge ordering and plotting data -------------------------
+# Reuse edge labels, ordering and classes from the sliding-window data.
+# Do not extract data from ggplot objects or reorder by edge_id.
+
+stopifnot(
+  all(c("edge_id", "edge_label", "edge_class_plot") %in%
+        names(candidate_moving_positive_plot))
+)
+
+edge_levels <- if (is.factor(candidate_moving_positive_plot$edge_label)) {
+  levels(candidate_moving_positive_plot$edge_label)
+} else {
+  sort(unique(as.character(candidate_moving_positive_plot$edge_label)))
+}
+
+class_levels <- if (is.factor(candidate_moving_positive_plot$edge_class_plot)) {
+  levels(candidate_moving_positive_plot$edge_class_plot)
+} else {
+  sort(unique(as.character(candidate_moving_positive_plot$edge_class_plot)))
+}
+
+edge_plot_ref <- candidate_moving_positive_plot %>%
+  transmute(
+    edge_id = as.character(edge_id),
+    edge_label_plot = factor(as.character(edge_label), levels = edge_levels),
+    edge_class_plot = factor(as.character(edge_class_plot), levels = class_levels)
+  ) %>%
+  distinct()
+
+stopifnot(
+  nrow(edge_plot_ref) == 73,
+  !anyDuplicated(edge_plot_ref$edge_id),
+  !anyNA(edge_plot_ref$edge_label_plot),
+  !anyNA(edge_plot_ref$edge_class_plot),
+  setequal(edge_plot_ref$edge_id, candidate_ids)
+)
+
+diet_random_plot <- diet_random_tests %>%
+  left_join(edge_plot_ref, by = "edge_id") %>%
+  mutate(
+    Diet = factor(Diet, levels = c("Vegan", "Vegetarian", "Omnivore")),
+    sig_marker = factor(sig_marker,
+                        levels = c("Nominal p < 0.05", "FDR < 0.10"))
+  )
+
+stopifnot(
+  nrow(diet_random_plot) == 219,
+  !anyNA(diet_random_plot$edge_label_plot),
+  !anyNA(diet_random_plot$edge_class_plot),
+  !anyNA(diet_random_plot$delta_random)
+)
+
+table(diet_random_plot$Diet, diet_random_plot$sig_marker, useNA = "ifany")
+
+
+### 9.2.5 Dietary-group empirical heatmap --------------------------------
+# Fill: observed frequency minus the matched random-subset mean.
+# ○ Nominal empirical p < 0.05; * within-edge BH-FDR < 0.10.
+# Neither annotation implies global FDR significance.
+
+fig_diet_random_sig <- ggplot(
+  diet_random_plot,
+  aes(x = Diet, y = edge_label_plot, fill = delta_random)
+) +
+  geom_tile(color = "grey90", linewidth = 0.25) +
+  geom_point(
+    data = filter(diet_random_plot, !is.na(sig_marker)),
+    aes(shape = sig_marker),
+    color = "black", size = 1.9, stroke = 0.65
+  ) +
+  facet_grid(
+    edge_class_plot ~ ., scales = "free_y",
+    space = "free_y", switch = "y"
+  ) +
+  scale_fill_gradient2(
+    low = "#4055A4", mid = "#FAFAFA", high = "#C13D72",
+    midpoint = 0, limits = c(-1, 1),
+    breaks = seq(-1, 1, length.out = 5),
+    labels = scales::label_number(accuracy = 0.1),
+    name = "Δ selection frequency\nvs. random subsets"
+  ) +
+  scale_shape_manual(
+    values = c("Nominal p < 0.05" = 1, "FDR < 0.10" = 8),
+    name = "Empirical comparison"
+  ) +
+  scale_x_discrete(limits = c("Vegan", "Vegetarian", "Omnivore")) +
+  scale_y_discrete(
+    labels = function(x) gsub("|||", " – ", x, fixed = TRUE),
+    expand = expansion(mult = c(0, 0))
+  ) +
+  labs(x = "Dietary group", y = NULL) +
+  guides(
+    shape = guide_legend(order = 1, override.aes = list(size = 2.5)),
+    fill = guide_colorbar(order = 2)
+  ) +
+  theme_classic(base_size = 10, base_family = "sans") +
+  theme(
+    strip.background = element_blank(),
+    strip.placement = "outside",
+    strip.text.y.left = element_text(face = "bold", angle = 90, size = 9),
+    axis.title.x = element_text(size = 10, margin = margin(t = 8)),
+    axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, size = 8),
+    axis.text.y = element_text(size = 7, margin = margin(r = 3)),
+    axis.ticks.y = element_blank(),
+    axis.line.y = element_blank(),
+    panel.spacing = grid::unit(0.8, "lines"),
+    legend.title = element_text(size = 9),
+    legend.text = element_text(size = 8),
+    legend.key.height = grid::unit(1.5, "cm")
+  )
+
+fig_diet_random_sig
+
+ggsave(file.path(fig_dir, "fig_diet_random_sig.png"),
+       fig_diet_random_sig, width = 6.6, height = 9, dpi = 300)
+ggsave(file.path(fig_dir, "fig_diet_random_sig.svg"),
+       fig_diet_random_sig, width = 6.6, height = 9)
+
+
+
 
 
 

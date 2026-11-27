@@ -1,34 +1,43 @@
-## 2_nutrient_supp.R
+# VVO/scripts/02s_nutrients_supp.R
+## 2026.10.16
 
-# Description:  test the effect of supplement to Dietary pattern
-# Author:       Jiyan Xu
-# Date:         2026-05-20
-# Project:      VVO
-# Input:        
-#   - data/input/metadata.rds
-#   - data/input/legend.rds
-#   - data/input/supp_daily_wide.rds"))
-#   - data/input/food_supp_map_anno.rds"))
-# Output:    
-#   - data/tmp_supp/metadata_nutr_total.rds
-#   - data/tmp_supp/nutrient_annotation_total.rds
-#   - data/tmp_supp/reps_nutr_total.rds
-#   - data/tmp_supp/metadata_reps_pca_total.rds
-#   - res_supp/table/dietary_gradient_scaling_parameters_total.csv
-#   - res_supp/table/Nutr_mod_para_total.csv
-#   - res_supp/fig/p_diet_sR2_total.svg
-#   - res_supp/fig/p_dend_total.svg
-#   - res_supp/fig/p_diet_sR2_reps_total.svg
-#   - res_supp/fig/p_biplot_coord_cos2_total_mult4.svg
-#   - res_supp/figp_biplot_pc2_total_sig.svg.svg
-#   - res_supp/p_biplot_pc1_total.svg
-#   - res_supp/p_pc2_compare.svg
-#   - res_supp/p_pca_shift.svg
-#   - res_supp/p_NIG2_total_med_box.svg
+# Revision 1 – Nutrient gradient analyses
+#
+# Naming convention:
+#
+# food_abs
+#   Food-derived absolute nutrient intake
+#   No energy adjustment
+#
+# food_dens
+#   Food-derived nutrient density per 1000 kcal
+#   Energy-adjusted
+#   PRIMARY analysis
+#
+# food_dens_tlog
+#   Food-derived nutrient density per 1000 kcal
+#   Targeted log transformation of strongly right-skewed nutrients
+#   Sensitivity analysis
+#
+# foodsup_dens
+#   Food + supplement-derived nutrient exposure per 1000 kcal
+#   Supplement-inclusive sensitivity analysis
+#
+# Main PCA / NIG object names:
+#   pca_food_abs
+#   pca_food_dens
+#   pca_food_dens_tlog
+#   pca_foodsup_dens
+#
+#   NIG1_food_abs / NIG2_food_abs
+#   NIG1_food_dens / NIG2_food_dens
+#   NIG1_food_dens_tlog / NIG2_food_dens_tlog
+#   NIG1_foodsup_dens / NIG2_foodsup_dens
+#
+# Primary revised NIG2:
+#   NIG2_food_dens
 
-
-
-# 0. Setup -----------
+# 0. setup ----
 # Clean environment
 rm(list = ls())
 
@@ -42,28 +51,28 @@ library(ggplot2)
 
 library(dendextend)
 library(ggdendro)
+library(patchwork)
 library(scales)
+library(effectsize)
+library(e1071)
 
 library(factoextra)
 library(ggrepel)
 
 library(car)
 library(ggbeeswarm)
-library(ggpubr)
+
 
 # (Optional) check package versions for reproducibility
 sessionInfo()
 
 
-
-
-
-# 1. Define paths, parameters ----------
+# 1. Define paths, parameters ----
 
 # Define paths
-data_dir <- "data"
-data_tmp_dir <- file.path(data_dir, "tmp_supp")
-output_dir <- "res_supp"
+data_dir <- "data_git"
+data_tmp_dir <- file.path(data_dir, "tmp_supp_all")
+output_dir <- "res_supp_all"
 fig_dir <- file.path(output_dir, "fig")
 table_dir <- file.path(output_dir, "table")
 
@@ -81,1244 +90,852 @@ grpcol_diet <- c("omnivore" = "#a6611a",
                  "vegan" = "#01665e")
 
 
-grpcol_lean <- c( "plant_leaning"  = "#99d594",
-                  "animal_leaning" = "#fc8d59")
+# 2. Load data ----
+
+metadata <- readRDS(file.path(data_dir, "raw/metadata_update.rds"))
+legend <- readRDS(file.path(data_dir, "raw/legend_update.rds"))
+
+supp_daily_wide <- readRDS(file.path(data_tmp_dir, "supp_daily_wide.rds"))
+food_supp_map_anno <- readRDS(file.path(data_tmp_dir, "food_supp_map_anno.rds"))
+supp_map_add <- readRDS(file.path(data_tmp_dir, "supp_map_add.rds"))
+
+nutrient_data <- readRDS(file.path(data_tmp_dir, "nutrient_data.rds"))
+nutrient_food_abs <- nutrient_data$food_abs
+nutrient_food_dens <- nutrient_data$food_dens
+
+str(supp_daily_wide)
+str(food_supp_map_anno)
+str(supp_map_add)
 
 
+# 3. Supplement-inclusive nutrients ----
 
-# 2. ---- START -------
-#  use the supp feature table to see what we could find
+energy_var <- "dr1tkcal"
+nutrient_vars <- names(nutrient_food_dens)
 
-# hypothesis: suppose the supplement are absorbed as well as natural food
-## sensitivity / simplifying assumption
-metadata <- readRDS(file.path(data_dir, "input/metadata.rds"))
-legend <- readRDS(file.path(data_dir, "input/legend.rds"))
+# Supplement-addable nutrients
+supp_add_vars <- supp_map_add %>%
+  distinct(food_col) %>%
+  pull(food_col)
 
-supp_daily_wide <- readRDS(file.path(data_dir, "input/supp_daily_wide.rds"))
-food_supp_map_anno <- readRDS(file.path(data_dir, "input/food_supp_map_anno.rds"))
+length(supp_add_vars)
+# 16
+
+nutrient_annotation <- legend %>%
+  dplyr::filter(type == "nutrient")
+
+nutrient_annotation_foodsup_dens <- legend %>%
+  dplyr::filter(type == "nutrient")%>%
+  filter(col_name %in% nutrient_vars) %>%
+  mutate(has_supp = col_name %in% supp_add_vars,
+    label_foodsup = if_else(has_supp, paste0(label, "†"), label))
+
+write.csv(nutrient_annotation_foodsup_dens, file.path(table_dir,"nutrient_annotation_foodsup_dens.csv"))
+
+# 3.1 Basic QC and alignment
+
+# Exactly 16 supplement-addable nutrients
+stopifnot(n_distinct(supp_map_add$food_col) == 16)
+
+# All supplement-addable nutrients are included in the nutrient dataset
+stopifnot(all(supp_add_vars %in% nutrient_vars))
+
+# All 16 daily supplement variables exist
+stopifnot(all(paste0(supp_add_vars, "_supp_daily") %in% names(supp_daily_wide)))
+
+# Check supplement missingness
+supp_daily_wide %>%
+  summarise(across(-sample_id, ~ sum(is.na(.x))))
+
+sum(is.na(supp_daily_wide))
+
+# Check nutrient dataset alignment
+stopifnot(
+  identical(rownames(metadata), rownames(nutrient_food_abs)),
+  identical(rownames(metadata), rownames(nutrient_food_dens)),
+  identical(names(nutrient_food_abs), names(nutrient_food_dens)),
+  length(nutrient_vars) == 29
+)
+
+# Align supplement table to metadata by sample_id
+stopifnot(setequal(rownames(metadata), supp_daily_wide$sample_id))
+
+supp_daily_aligned <- supp_daily_wide %>%
+  slice(match(rownames(metadata), sample_id)) %>%
+  column_to_rownames("sample_id")
+
+stopifnot(identical(rownames(metadata), rownames(supp_daily_aligned)))
 
 
-food_daily_wide <- metadata %>% 
-  select(starts_with("dr1t")) %>% 
-  rename_with(~ paste0(.x, "_food"))
+# 3.2 Add supplement-derived intake
 
-food_cols <- names(food_daily_wide) %>%
-  str_subset("_food$") %>%
-  str_remove("_food$")
-# 30
+# Start from absolute food-derived nutrient intake
+nutrient_foodsup_total <- nutrient_food_abs
 
-nutrient_daily_wide <- food_daily_wide %>%
-  rownames_to_column("sample_id") %>% 
-  full_join(supp_daily_wide, by = "sample_id")
-
-for (x in food_cols) {
-  food_col <- paste0(x, "_food")
-  supp_col <- paste0(x, "_supp_daily")
-  total_col <- paste0(x, "_daily")
-  
-  if (food_col %in% names(nutrient_daily_wide)) {
-    nutrient_daily_wide[[total_col]] <-
-      nutrient_daily_wide[[food_col]] + coalesce(nutrient_daily_wide[[supp_col]], 0)
-  }
+# Add supplement-derived daily intake where available
+for (v in supp_add_vars) {
+  supp_v <- paste0(v, "_supp_daily")
+  nutrient_foodsup_total[[v]] <- nutrient_foodsup_total[[v]] + supp_daily_aligned[[supp_v]]
 }
 
-library(tidyverse)
 
-n_food <- names(nutrient_daily_wide) %>%
-  str_subset("_food$") %>%
-  length()
+# 3.3 QC after adding supplement-derived intake 
+non_supp_vars <- setdiff(nutrient_vars, supp_add_vars)
 
-n_supp <- names(nutrient_daily_wide) %>%
-  str_subset("_supp_daily$") %>%
-  length()
+# Nutrients without mapped supplements must remain unchanged
+stopifnot(all(vapply(non_supp_vars, function(v) {isTRUE(all.equal(
+  nutrient_foodsup_total[[v]],nutrient_food_abs[[v]], tolerance = 1e-12))}, logical(1))))
 
-n_daily <- names(nutrient_daily_wide) %>%
-  str_subset("_daily$") %>%
-  str_subset("(?<!supp)_daily$", negate = FALSE) %>%
-  length()
+# Supplement-inclusive exposure should not be lower than food-only exposure
+stopifnot(all(vapply(supp_add_vars, function(v) {all(
+  nutrient_foodsup_total[[v]] >= nutrient_food_abs[[v]],  na.rm = TRUE)},logical(1))))
 
-tibble(type = c("food", "supp_daily", "daily_total"),
-  n_col = c(n_food, n_supp, n_daily))
-# A tibble: 3 × 2
-# type        n_col
-# <chr>       <int>
-# 1 food           30
-# 2 supp_daily     16
-# 3 daily_total    30
+# Check dimensions, row order, and variable order
+stopifnot(
+  identical(dim(nutrient_foodsup_total), dim(nutrient_food_abs)),
+  identical(rownames(nutrient_foodsup_total), rownames(metadata)),
+  identical(names(nutrient_foodsup_total), nutrient_vars))
 
 
+# 3.4 Energy-adjusted food + supplement exposure 
+stopifnot(all(is.finite(metadata[[energy_var]]) & metadata[[energy_var]] > 0))
 
-## vis -----------
-library(tidyverse)
+nutrient_foodsup_dens <- nutrient_foodsup_total
 
-##  Overview --------------
+nutrient_foodsup_dens[] <- lapply(nutrient_foodsup_dens,
+  function(x) x / metadata[[energy_var]] * 1000)
 
-plot_df <- nutrient_daily_wide %>%
-  pivot_longer( cols = -sample_id,
-    names_to = c("food_col", "source"),
-    names_pattern = "^(dr1t[a-z0-9]+)_(food|supp_daily|daily)$",
-    values_to = "value" ) %>%
-  filter( !is.na(food_col),
-    source %in% c("food", "supp_daily", "daily"),
-    food_col %in% food_cols ) %>%
-  left_join(food_supp_map_anno %>%
-      select(food_col, food_full_label, food_label, food_unit, supp_col, supp_name) %>%
-      distinct(),
-      by = "food_col" ) %>%
-  mutate(source = factor(source,
-      levels = c("food", "supp_daily", "daily"),
-      labels = c("Food", "Supplement", "Total")),
-    food_label = fct_reorder(food_label, value, .fun = median, .desc = TRUE))
+stopifnot(
+  identical(dim(nutrient_foodsup_dens), dim(nutrient_food_dens)),
+  identical(rownames(nutrient_foodsup_dens), rownames(nutrient_food_dens)),
+  identical(names(nutrient_foodsup_dens), names(nutrient_food_dens)))
 
-p_nutrient_source_lg1p <- ggplot(plot_df, aes(x = source, y = value, fill = source)) +
-  geom_violin(trim = FALSE, alpha = 0.35, linewidth = 0.2) +
-  geom_boxplot(width = 0.18, outlier.size = 0.5, alpha = 0.8) +
-  facet_wrap(~ food_label, scales = "free_y", ncol = 4) +
-  scale_y_continuous(trans = "log1p") +
-  labs(x = NULL, y = "Daily intake (log1p scale)") +
-  theme_classic(base_size = 11, base_family = "sans") +
-  theme(legend.position = "none", strip.text = element_text(size = 9))
+# Nutrients without supplement data must remain identical after energy adjustment
+stopifnot(all(vapply(non_supp_vars, function(v) {isTRUE(all.equal(    
+  nutrient_foodsup_dens[[v]], nutrient_food_dens[[v]],tolerance = 1e-12))}, logical(1))))
 
-p_nutrient_source_lg1p
 
-# ggsave(file.path(fig_dir, "p_nutrient_source_lg1p.png"), p_nutrient_source_lg1p, width = 12, height = 12,  dpi = 300)
-# ggsave(file.path(fig_dir, "p_nutrient_source.svg"), p_nutrient_source , width = 12, height = 12)
+# 3.5 Add supplement sensitivity dataset to nutrient_data 
+nutrient_data$foodsup_dens <- nutrient_foodsup_dens
+
+names(nutrient_data)
+# [1] "food_abs" "food_dens" "food_dens_tlog" "foodsup_dens"
+
+saveRDS(nutrient_data,file.path(data_tmp_dir, "nutrient_data.rds"))
+
+nutrient_data <- readRDS("data_git/tmp_supp_all/nutrient_data.rds")
+
+str(nutrient_data)
+nutrient_foodsup_dens <- nutrient_data$foodsup_dens
 
 
 
-## .--- a --------------
-### diet R2 -------------
-daily_total_cols <- names(nutrient_daily_wide) %>%
-  str_subset("_daily$") %>%
-  setdiff(names(nutrient_daily_wide) %>%
-      str_subset("_supp_daily$"))
+# 4. PCA of supplement-inclusive nutrient exposure  ----
 
-length(daily_total_cols)
-# should be 30
+# 4.1 Primary food-density PCA for direct comparison
+pca_foodsup_dens <- prcomp(nutrient_foodsup_dens, center = TRUE,scale. = TRUE)
+var_explained_foodsup_dens <-  pca_foodsup_dens$sdev^2 /sum(pca_foodsup_dens$sdev^2) * 100
 
-nutrient_features_total <- nutrient_daily_wide %>%
-  select(sample_id, all_of(daily_total_cols))
+var_explained_foodsup_dens[1:6]
+# [1] 22.569280 14.390136 11.291804  7.532267  5.244902  4.559681
 
-metadata_nutr_total <- metadata %>%
-  rownames_to_column("sample_id") %>%
-  left_join(nutrient_features_total,by = "sample_id")
+pca_food_dens <- prcomp(nutrient_food_dens, center = TRUE,  scale. = TRUE)
+var_explained_food_dens <-pca_food_dens$sdev^2 /sum(pca_food_dens$sdev^2) * 100
 
-saveRDS(metadata_nutr_total, file.path(data_tmp_dir, "metadata_nutr_total.rds"))
+var_explained_food_dens[1:6]
+# [1] 30.153059 21.203582  8.927640  6.040550  4.419821  3.829249
 
 
-library(tidyverse)
+# 4.2 Fix PCA axis orientation
+pc1_sign_food_dens <- ifelse(mean(pca_food_dens$rotation[, "PC1"]) >= 0, 1, -1)
+pc2_sign_food_dens <- ifelse(pca_food_dens$rotation["dr1tsfa",  "PC2" ] >= 0,  1,  -1)
 
-nutrients_total <- daily_total_cols
+pc1_sign_foodsup_dens <- ifelse(mean(pca_foodsup_dens$rotation[, "PC1"]) >= 0, 1, -1)
+pc2_sign_foodsup_dens <- ifelse(pca_foodsup_dens$rotation["dr1tsfa",  "PC2"] >= 0,  1,  -1)
 
-partial_r2_results_total <- purrr::map_dfr(nutrients_total, function(nutr) {
- 
-   full_formula <- as.formula(paste(nutr, "~ Diet + Age_year + Female + BMI"))
-  reduced_formula <- as.formula(paste(nutr, "~ Age_year + Female + BMI"))
-  
-  fit_full <- lm(full_formula, data = metadata_nutr_total)
-  fit_reduced <- lm(reduced_formula, data = metadata_nutr_total)
-  
-  RSS_full <- deviance(fit_full)
-  RSS_reduced <- deviance(fit_reduced)
-  
-  partial_R2 <- (RSS_reduced - RSS_full) / RSS_reduced
-  
-  tibble( nutrient = nutr,
-    R2_model = summary(fit_full)$r.squared,
-    partial_R2 = partial_R2,
-    p_Diet = anova(fit_full)["Diet", "Pr(>F)"])
-}) %>%
-  mutate(p_adj = p.adjust(p_Diet, method = "BH"),
-    sig = case_when(p_adj < 0.1 ~ "FDR-adjusted p < 0.1",
-      TRUE ~ "Not significant"))
+# 4.3 PCA scores
+scores_food_dens <- tibble(
+  sample_id = rownames(metadata),
+  Diet = metadata$Diet,
+  NIG1_food_dens = pca_food_dens$x[, "PC1"] * pc1_sign_food_dens,
+  NIG2_food_dens = pca_food_dens$x[, "PC2"] * pc2_sign_food_dens)
 
+scores_foodsup_dens <- tibble(
+  sample_id = rownames(metadata),
+  Diet = metadata$Diet,
+  NIG1_foodsup_dens = pca_foodsup_dens$x[, "PC1"] * pc1_sign_foodsup_dens,
+  NIG2_foodsup_dens = pca_foodsup_dens$x[, "PC2"] * pc2_sign_foodsup_dens)
 
+# 4.4 Compare primary and supplement-inclusive NIG2 scores
+scores_compare_foodsup_dens <- scores_food_dens %>%
+  select(sample_id, Diet, NIG1_food_dens, NIG2_food_dens) %>%
+  left_join(scores_foodsup_dens %>%
+      select(sample_id, NIG1_foodsup_dens,NIG2_foodsup_dens),  by = "sample_id")
 
-nutrient_annotation <- legend %>% 
-  filter(type == "nutrient")
+cor_NIG2_foodsup_pearson <- cor.test(
+  scores_compare_foodsup_dens$NIG2_food_dens,
+  scores_compare_foodsup_dens$NIG2_foodsup_dens,
+  method = "pearson"
+)
 
-add_cols <- food_supp_map_anno %>% 
-  filter(relation_type %in% c("direct", "direct_or_close")) %>%
-  pull(food_col) %>%
-  unique()
+cor_NIG2_foodsup_spearman <- cor.test(
+  scores_compare_foodsup_dens$NIG2_food_dens,
+  scores_compare_foodsup_dens$NIG2_foodsup_dens,
+  method = "spearman", exact = FALSE
+)
 
-add_cols
-# [1] "dr1tcalc"       "dr1tmagn"       "dr1tiron"       "dr1tvita"       "dr1tvitd"       "dr1tvite"       "dr1tvitb1"     
-# [8] "dr1tb2"         "dr1tniacinequi" "dr1tvitb6"      "dr1tvitb12"     "dr1tvitc"       "dr1tfa"         "dr1tzinc"      
-# [15] "dr1tiodine"     "dr1tcholine"
+cor_NIG2_foodsup_pearson
 
 
-nutrient_annotation_total <- nutrient_annotation %>%
-  mutate(col_name = paste0(as.character(col_name), "_daily"),
-    has_supp = str_remove(col_name, "_daily$") %in% add_cols
+cor_NIG2_foodsup_spearman
+
+
+## stable2 ------------
+# 2. Food + oral supplements PCA
+# Reuse the finalized pca_foodsup_dens object if already available.
+# Otherwise, fit PCA using the same 29 energy-adjusted nutrient variables.
+pca_foodsup_dens <- prcomp(nutrient_data$foodsup_dens, center = TRUE, scale. = TRUE)
+
+pc1_sign_foodsup_dens <- ifelse(mean(pca_foodsup_dens$rotation[, "PC1"]) >= 0, 1, -1)
+pc2_sign_foodsup_dens <- ifelse(pca_foodsup_dens$rotation["dr1tsfa", "PC2"] >= 0, 1, -1)
+
+
+supp_pca_s2 <- tibble(
+  col_name = rownames(pca_foodsup_dens$rotation),
+  Analysis = "Food + oral supplements",
+  `Scaling mean` = unname(pca_foodsup_dens$center),
+  `Scaling SD` = unname(pca_foodsup_dens$scale),
+  `PC1 loading` = unname(pca_foodsup_dens$rotation[, "PC1"] * pc1_sign_foodsup_dens),
+  `PC2 loading` = unname(pca_foodsup_dens$rotation[, "PC2"] * pc2_sign_foodsup_dens)
+) %>%
+  left_join(nutrient_annotation, by = "col_name") %>%
+  mutate(
+    `Full name` = stringr::str_replace_all(as.character(full_label), "/d", "/1,000 kcal"),
+    `Full name` = if_else(
+      col_name %in% supp_add_vars,
+      sub("\\)$", "; supplements included)", `Full name`),
+      `Full name`
+    )
   ) %>%
-  mutate(label = if_else(has_supp, paste0(label, "+supp"), label),
-    full_label = if_else( has_supp, str_replace(full_label, "\\)$", ", food + supplement)"),full_label)
-  ) %>%
-  select(type, col_name, full_label, label)
-
-saveRDS(nutrient_annotation_total, file.path(data_tmp_dir, "nutrient_annotation_total.rds"))
+  arrange(col_name) %>%
+  select(Analysis, col_name, label, `Full name`,
+         `Scaling mean`, `Scaling SD`, `PC1 loading`, `PC2 loading`)
 
 
+dim(supp_pca_s2)
+supp_pca_s2
+write.csv(supp_pca_s2, file.path(table_dir, "supp_pca_s2_panel_b.csv"))
 
-plot_df_total <- partial_r2_results_total %>%
-  left_join(nutrient_annotation_total,  by = c("nutrient" = "col_name")) %>%
-  mutate(sig = factor(sig,levels = c("FDR-adjusted p < 0.1", "Not significant")) ) %>%
-  arrange(sig, desc(partial_R2)) %>%
-  mutate(label = factor(label, levels = rev(unique(label))) )
-
-p_diet_sR2_total <- ggplot(plot_df_total, aes(x = label)) +
-  # overall R²
-  geom_col( aes(y = R2_model),fill = "grey85",color = "grey60",  width = 0.6) +
-  # Diet partial R²
-  geom_col( aes(y = partial_R2, fill = sig),  width = 0.55) +
-  scale_fill_manual(values = c("FDR-adjusted p < 0.1" = "#4C72B0",  "Not significant" = "grey60" )) +
-  coord_flip() +
-  theme_bw(base_size = 14, base_family = "sans") +
-  theme(axis.text = element_text(color = "black"),
-    axis.title = element_text(color = "black"),
-    axis.title.y = element_text(color = "black",margin = margin(r = 10)),
-    axis.title.x = element_text(color = "black",margin = margin(t = 10),size = 12),
-    legend.text = element_text(color = "black"),
-    legend.title = element_text(color = "black")) +
-  labs( x = "",  y = "Explained variance (R²)",  fill = "Significance")
-
-p_diet_sR2_total
-
-ggsave(file.path(fig_dir, "p_diet_sR2_total.png"), p_diet_sR2_total, width = 5.5, height = 7,  dpi = 300)
-ggsave(file.path(fig_dir, "p_diet_sR2_total.svg"), p_diet_sR2_total, width = 5.5, height = 7)
+sprintf("%.15f", pca_foodsup_dens$scale[1:10])
 
 
+# 4.5 Compare NIG2 loading structure
+identical(rownames(pca_food_dens$rotation),rownames(pca_foodsup_dens$rotation))
+
+loading_compare_foodsup_dens <- tibble(
+  variable = rownames(pca_food_dens$rotation),
+  NIG2_food_dens =  pca_food_dens$rotation[, "PC2"] * pc2_sign_food_dens,
+  NIG2_foodsup_dens = pca_foodsup_dens$rotation[, "PC2"] * pc2_sign_foodsup_dens) %>%
+  left_join(nutrient_annotation %>%
+      select(variable = col_name, label), by = "variable") %>%
+  mutate(has_supp = variable %in% supp_add_vars,
+    delta_loading = NIG2_foodsup_dens - NIG2_food_dens)
+
+
+loading_compare_foodsup_dens %>%
+  arrange(desc(abs(delta_loading)))
+
+loading_compare_foodsup_dens %>%
+  filter(variable %in% c("dr1tvitb12", "dr1tvitd", "dr1tiodine"))
+
+
+cor_loading_NIG2_foodsup_dens <- cor.test(
+  loading_compare_foodsup_dens$NIG2_food_dens,
+  loading_compare_foodsup_dens$NIG2_foodsup_dens,
+  method = "spearman",
+  exact = FALSE)
+
+cor_loading_NIG2_foodsup_dens
+
+# 4.6 Dietary-group associations
+fit_NIG1_foodsup_dens <- aov(NIG1_foodsup_dens ~ Diet,data = scores_foodsup_dens)
+fit_NIG2_foodsup_dens <- aov(NIG2_foodsup_dens ~ Diet,data = scores_foodsup_dens)
+
+summary(fit_NIG1_foodsup_dens)
+
+summary(fit_NIG2_foodsup_dens)
+
+
+tukey_NIG1_foodsup_dens <- TukeyHSD(fit_NIG1_foodsup_dens)
+tukey_NIG2_foodsup_dens <- TukeyHSD(fit_NIG2_foodsup_dens)
+
+tukey_NIG1_foodsup_dens
+
+tukey_NIG2_foodsup_dens
+
+
+eta_NIG1_foodsup_dens <- effectsize::eta_squared(fit_NIG1_foodsup_dens, partial = FALSE)
+eta_NIG2_foodsup_dens <- effectsize::eta_squared(fit_NIG2_foodsup_dens, partial = FALSE)
+
+eta_NIG1_foodsup_dens
+
+eta_NIG2_foodsup_dens
 
 
 
 
-### dendrogram -----------------
-library(dendextend)
-library(ggdendro)
-library(patchwork)
-library(scales)
+# 5. Visualize ----
+
+
+#  Fig. S5a: supplement-inclusive PCA
+## --> Fig. S5a ----------
+
 library(tidyverse)
-
-# 30 total nutrient columns
-daily_total_cols <- names(nutrient_daily_wide) %>%
-  str_subset("_daily$") %>%
-  setdiff(names(nutrient_daily_wide) %>% str_subset("_supp_daily$"))
-
-# total nutrient feature table
-nutrient_features_total <- nutrient_daily_wide %>%
-  select(sample_id, all_of(daily_total_cols)) %>%
-  column_to_rownames("sample_id")
-
-# order by updated label
-var_order_total <- plot_df_total %>%
-  arrange(label) %>%
-  pull(nutrient)
-
-# Spearman correlation matrix
-cor_mat_total <- cor( nutrient_features_total[, var_order_total],
-  method = "spearman",use = "pairwise.complete.obs")
-
-dist_mat_total <- as.dist(1 - abs(cor_mat_total))
-hc_total <- hclust(dist_mat_total, method = "average")
-dend_total <- as.dendrogram(hc_total)
-dend_rot_total <- dendextend::rotate(dend_total, var_order_total)
-
-ddata_total <- dendro_data(dend_rot_total, type = "rectangle")
-seg_total <- ddata_total$segments
-
-p_dend_total <- ggplot(seg_total) +
-  geom_segment( aes(x = x, y = y, xend = xend, yend = yend),
-    colour = "grey30", linewidth = 0.6) +
-  geom_hline( yintercept = 0.3, linetype = "22", colour = "firebrick3", linewidth = 0.6, alpha = 0.8) +
-  annotate("text",  x = Inf, y = 0.3, label = "ρ = 0.7", hjust = 1.1, vjust = -0.5, colour = "firebrick3", size = 3) +
-  scale_y_continuous( name = "Spearman correlation (|ρ|)",
-    breaks = 1 - seq(0.2, 1.0, 0.2),
-    labels = function(x) scales::number(1 - x, accuracy = 0.1),
-    expand = expansion(mult = c(0, 0.02))) +
-  coord_flip() +
-  theme_minimal(base_size = 10, base_family = "sans") +
-  theme(axis.text.y  = element_blank(),
-    axis.title.y = element_blank(),
-    axis.ticks.y = element_blank(),
-    panel.grid   = element_blank(),
-    plot.margin  = margin(5.5, 5.5, 5.5, 5.5)  )
-
-p_dend_total
-
-ggsave(file.path(fig_dir, "p_dend_total.png"), p_dend_total, width = 2.0, height = 7, dpi = 300)
-ggsave(file.path(fig_dir, "p_dend_total.svg"), p_dend_total, width = 2.0, height = 7)
-
-
-
-### reps------------
-h_cut <- 0.3
-
-nutrient_cluster_total <- cutree(hc_total, h = h_cut) %>%
-  tibble( nutrient = names(.),
-    cluster  = as.integer(.))
-
-nutrient_cluster_r2_total <- nutrient_cluster_total %>%
-  left_join(partial_r2_results_total %>%
-      select(nutrient, partial_R2, p_Diet, p_adj),
-    by = "nutrient" )
-
-reps_nutrients_total <- nutrient_cluster_r2_total %>%
-  group_by(cluster) %>%
-  arrange(desc(partial_R2), .by_group = TRUE) %>%
-  slice(1) %>%
-  ungroup()
-
-reps_nutrients_total
-
-reps_nutr_total <- reps_nutrients_total$nutrient
-reps_nutr_total 
-# [1] "dr1tvitc_daily"       "dr1tiron_daily"       "dr1tvitd_daily"       "dr1talc_daily"        "dr1tniacinequi_daily"
-# [6] "dr1tcarb_daily"       "dr1tpota_daily"       "dr1tzinc_daily"       "dr1tpufa_daily"       "dr1tcalc_daily"      
-# [11] "dr1tsodi_daily"       "dr1tmufa_daily"       "dr1tfa_daily"         "dr1tiodine_daily"     "dr1tcholine_daily"   
-# [16] "dr1tfibe_daily"       "dr1tchol_daily"       "dr1tvitb12_daily"     "dr1tsfa_daily"
-
-
-saveRDS(reps_nutr_total, file.path(data_tmp_dir, "reps_nutr_total.rds"))
-
-
-### reps label in diet R2 plot-----------
-
-plot_df_total2 <- plot_df_total %>%
-  mutate(is_reps = nutrient %in% reps_nutrients_total$nutrient)
-
-p_diet_sR2_reps_total <- ggplot(plot_df_total2, aes(x = label)) +
-  geom_col(aes(y = R2_model),
-    fill  = "grey85",  color = "grey60",width = 0.6 ) +
-  geom_col( aes(y = partial_R2, fill = sig),width = 0.55) +
-  scale_y_continuous(expand = expansion(mult = c(1.25, 0.02))) +
-  scale_fill_manual(values = c( "FDR-adjusted p < 0.1" = "#4C72B0","Not significant" = "grey60")) +
-  coord_flip() +
-  scale_x_discrete(labels = NULL) +
-  geom_text(data = plot_df_total2 %>% filter(!is_reps),
-    aes(y = -0.03, label = label),
-    hjust = 1,  size = 3.5,   family = "sans",  fontface = "plain") +
-  geom_text(data = plot_df_total2 %>% filter(is_reps),
-    aes(y = -0.03, label = label),
-    hjust = 1,  size = 3.5,   family = "sans",  fontface = "bold", color = "black") +
-  theme_classic(base_size = 11, base_family = "sans") +
-  theme(text = element_text(family = "sans"),
-    axis.title.y = element_text(margin = margin(r = 10)),
-    axis.title.x = element_text(margin = margin(t = 10))
-  ) +
-  labs( x = NULL,  y = "Explained variance (R²)",   fill = "Significance" )
-
-p_diet_sR2_reps_total
-
-ggsave(file.path(fig_dir, "p_diet_sR2_reps_total.png"), p_diet_sR2_reps_total, width = 5.5, height = 7, dpi = 300)
-ggsave(file.path(fig_dir, "p_diet_sR2_reps_total.svg"), p_diet_sR2_reps_total, width = 5.5, height = 7)
-
-
-
-
-## .--- b --------------
-## use new total data:
-
-# reps_nutr_total
-# Nutrient_reps_total
-# nutrient_annotation_total
-# metadata_total  - nutrient_daily_wide - metadata_nutr_total
-# 
-# metadata_nutr_total <- metadata_updata %>% 
-#   rownames_to_column("sample_id") %>% 
-#   select(sample_id:Diet_dur_y) %>% 
-#   left_join(nutrient_daily_wide)
-
-# head(reps_nutr)
-# [1] "dr1talc"  "dr1tcarb" "dr1tfa"   "dr1tcalc" "dr1tvite" "dr1tsodi"
-
-# reverse the order
-reps_nutr_total_rev <- rev(reps_nutr_total)
-
-### Scaling -----------
-
-# Scaling parameters (total intake)
-
-nutrient_df_total <- metadata_nutr_total[, reps_nutr_total_rev]
-
-nutrient_scaled_total <- scale(nutrient_df_total)
-
-center_total <- attr(nutrient_scaled_total, "scaled:center")
-scale_sd_total <- attr(nutrient_scaled_total, "scaled:scale")
-
-scaling_parameters_total <- tibble(
-  nutrient = names(center_total),
-  mean = center_total,
-  sd = scale_sd_total
-) %>%
-  as.data.frame() %>%
-  left_join(
-    nutrient_annotation_total %>%
-      rename(nutrient = "col_name") %>%
-      select(-type),
-    by = "nutrient"
-  )
-
-scaling_parameters_total
-
-write_csv(scaling_parameters_total, file.path(table_dir, "dietary_gradient_scaling_parameters_total.csv"))
-
-
-
-### PCA -------------
-Nutrient_reps_total <- metadata_nutr_total %>%
-  select(sample_id, all_of(reps_nutr_total_rev)) %>% 
-  column_to_rownames("sample_id")
-
-### 
-library(FactoMineR)
-
-res.pca.total <- PCA(Nutrient_reps_total, graph = FALSE)
-
-print(res.pca.total)
-
-
-
-# library(factoextra)
-# 
-# eig.val.total <- get_eigenvalue(res.pca.total)
-# 
-# eig.val.total
-
-
-
-## 1. variance explained by PCx
-
-p_scree_total <- fviz_eig(
-  res.pca.total,addlabels = TRUE,  ylim = c(0, 40),
-  barfill = "grey70",  barcolor = "grey40",  linecolor = "black",  ncp = 10) +
-  theme_classic(base_size = 14, base_family = "sans") +
-  scale_y_continuous(expand = expansion(mult = c(0, 0)) ) +
-  scale_x_discrete(expand = expansion(add = c(0.2, 1)) ) +
-  labs(title = NULL)
-
-p_scree_total
-
-## consider to take PC1 and PC2
-
-ggsave(file.path(fig_dir, "p_scree_total.png"), p_scree_total, width = 6,height = 5, dpi = 300)
-ggsave(file.path(fig_dir, "p_scree_total.svg"), p_scree_total, width = 6,height = 5)
-
-
-
-## compare 1
-
-## retrieve the PCA result of food only
-metadata <- readRDS(file.path(data_dir, "input/metadata.rds"))
-nutrient_features <- metadata %>%   dplyr::select(starts_with("dr1t"))
-reps_nutr <- readRDS("data/tmp/reps_nutr.rds")
-Nutrient_reps <- nutrient_features %>%
-  dplyr::select(all_of(rev(reps_nutr)))
-
-library(FactoMineR)
-res.pca <- PCA(Nutrient_reps, graph = FALSE);
-print(res.pca)
-
-library(factoextra)
-eig.val <- get_eigenvalue(res.pca)
-
-
-## PCA reusult of +supp
-Nutrient_reps_total <- metadata_nutr_total %>%
-  select(sample_id, all_of(reps_nutr_total_rev)) %>% 
-  column_to_rownames("sample_id")
-
-### 
-library(FactoMineR)
-
-res.pca.total <- PCA(Nutrient_reps_total, graph = FALSE)
-
-print(res.pca.total)
-
-
-
-library(factoextra)
-
-eig.val.total <- get_eigenvalue(res.pca.total)
-
-
-## take PC1 and PC2 ---------------
-
-### biplot------
-## points + arrow
-
-
-nutr_reps_pca_total <- prcomp(Nutrient_reps_total,scale. = TRUE)
-
-summary(nutr_reps_pca_total)
-
-# 1.
-# PCA scores to plot the points
-scores_total_raw <- as.data.frame(nutr_reps_pca_total$x[, 1:2]) %>%
-  rownames_to_column("sample_id") %>%
-  rename(PC1_raw = PC1,PC2_raw = PC2) %>%
-  mutate(# PC1 = -PC1_raw,  # PC2 = -PC2_raw,
-    Diet = metadata_nutr_total$Diet) 
-
-# anchor sample
-anchor_id <- "SMPL69"
-
-anchor_row <- scores_total_raw %>%
-  filter(sample_id == anchor_id)
-
-# automatically orient PCs
-pc1_sign <- ifelse(anchor_row$PC1_raw > 0, 1, -1)
-pc2_sign <- ifelse(anchor_row$PC2_raw < 0, 1, -1)
-
-scores_total <- scores_total_raw %>%
-  mutate( PC1 = PC1_raw * pc1_sign,
-    PC2 = PC2_raw * pc2_sign,
-    Diet = metadata_nutr_total$Diet) 
-
-saveRDS(scores_total, file.path(data_tmp_dir, "scores_total.rds"))
-
-## save parameters
-library(factoextra)
-
-nutr_reps_pca_total <- prcomp(Nutrient_reps_total,scale. = TRUE)
-
-summary(nutr_reps_pca_total)
-
-nutr_reps_pca_loading_total <- round( nutr_reps_pca_total$rotation[, 1:2],  2) %>%
-  as.data.frame() %>%
-  rownames_to_column("col_name") %>%
-  # mutate(
-  #   PC2 = -PC2   # keep dr1tchol with positive PC2
-  # ) %>%
-  mutate( PC1 = PC1 * pc1_sign,  PC2 = PC2 * pc2_sign ) %>%
-  left_join(nutrient_annotation_total %>%
-              select(-type),  by = "col_name" ) %>%
-  rename( nutrient = "col_name",PC1_loading = "PC1",PC2_loading = "PC2" )
-
-nutr_reps_pca_loading_total
-
-Nutr_mod_para_total <- scaling_parameters_total %>%
-  left_join(nutr_reps_pca_loading_total %>%
-              select(nutrient, PC1_loading, PC2_loading),
-            by = "nutrient" ) %>%
-  select( nutrient, label, full_label, everything()  )
-
-write_csv(Nutr_mod_para_total,file.path(table_dir, "Nutr_mod_para_total.csv"))
-
-
-
-# 2.
-# Explained variance on X/Y axis
-var_exp_total <- round(100 * summary(nutr_reps_pca_total)$importance[2, 1:2],  1)
-var_exp_total
-
-
-# 3.
-# PCA variable coordinates and cos2 from FactoMineR
-
-library(FactoMineR)
-
-res.pca.total <- PCA(Nutrient_reps_total, graph = FALSE)
-
-print(res.pca.total)
-
-var_total <- get_pca_var(res.pca.total)
-
-cos2_dim12_df_total <- as.data.frame(
-  var_total$cos2[, 1:2, drop = FALSE]
-) %>%
-  rownames_to_column("col_name") %>%
-  mutate(cos2_dim12 = Dim.1 + Dim.2 ) %>%
-  select(col_name, cos2_dim12)
-
-
-# 4.
-# add arrows to show the nutrient vectors
-arrow_mult <- 4
-label_size <- 5
-
-nutr_coord_total <- as.data.frame(
-  var_total$coord[, 1:2, drop = FALSE]
-) %>%
-  rownames_to_column("col_name") %>%
-  rename(PC1_raw = Dim.1, PC2_raw = Dim.2 ) %>%
-  # mutate(PC1 = PC1_raw, PC2 = -PC2_raw) %>%
-  mutate(PC1 = PC1_raw, PC2 = PC2_raw) %>%
-  left_join(nutrient_annotation_total, by = "col_name" ) 
-  # rename( PC1_raw = Dim.1,PC2_raw = Dim.2 ) %>%
-  # mutate( PC1 = PC1_raw * pc1_sign,  PC2 = PC2_raw * pc2_sign ) %>%
-  # left_join(nutrient_annotation_total,  by = "col_name"  )
-
-# Add cos2 for arrow/label color
-nutr_coord_cos2_total <- nutr_coord_total %>%
-  left_join(cos2_dim12_df_total, by = "col_name" ) %>%
-  mutate(label = if_else(is.na(label) | label == "", col_name, label ),
-    PC1s = PC1 * arrow_mult,
-    PC2s = PC2 * arrow_mult )
-
-# 5.
-# plot
-library(ggnewscale)
+library(ggplot2)
 library(ggrepel)
+library(ggnewscale)
+library(grid)
 
-p_biplot_coord_cos2_total <- ggplot() +
-  geom_hline(yintercept = 0,linetype = "dashed",color = "grey60") +
-  geom_vline(xintercept = 0,linetype = "dashed",color = "grey60") +
-  # sample scores
-  geom_point(data = scores_total,  aes(PC1, PC2, fill = Diet),
-    size = 3,   alpha = 0.7,  shape = 21,   color = "white",  stroke = 0.4) +
- 
-  # # add sample id
-  # geom_text_repel(data = scores_total,aes(PC1, PC2, label = sample_id),   
-  #                 size = 2.5, family = "sans", color = "grey20", max.overlaps = 50,
-  #                 box.padding = 0.3,point.padding = 0.2,segment.size = 0.15,  show.legend = FALSE ) +
-  
-  # scale_fill_manual(values = grpcol_diet, name = "Dietary group") +
-  
-  scale_fill_manual(values = grpcol_diet, 
-                    breaks = c("omnivore", "vegetarian", "vegan"),
-                    labels = c("Omnivore", "Vegetarian", "Vegan"),
-                    name = "Dietary group") +
+diet_levels <- c("omnivore", "vegetarian", "vegan")
+diet_labels <- c("Omnivore", "Vegetarian", "Vegan")
+
+# Common NIG plotting scale
+nig_limits <- c(-6, 10)
+nig_breaks <- seq(-6, 10, by = 2)
+
+scores_foodsup_dens <- scores_foodsup_dens %>%
+  mutate(Diet = factor(Diet, levels = diet_levels))
+
+var_exp_foodsup_dens <- round(var_explained_foodsup_dens[1:2], 1)
+
+
+# 1 PCA variable coordinates
+
+coord_all_foodsup_dens <- sweep(pca_foodsup_dens$rotation, 2, pca_foodsup_dens$sdev, `*`)
+
+cos2_dim12_foodsup_dens <- (coord_all_foodsup_dens[, 1]^2 + coord_all_foodsup_dens[, 2]^2) / 
+  rowSums(coord_all_foodsup_dens^2)
+
+arrow_mult <- 4
+label_size <- 3.2
+
+nutr_coord_foodsup_dens_plot <- tibble(
+  col_name = rownames(pca_foodsup_dens$rotation),
+  NIG1 = coord_all_foodsup_dens[, 1] * pc1_sign_foodsup_dens,
+  NIG2 = coord_all_foodsup_dens[, 2] * pc2_sign_foodsup_dens,
+  cos2_dim12 = cos2_dim12_foodsup_dens) %>%
+  left_join(nutrient_annotation_foodsup_dens %>%
+      select(col_name, label, label_foodsup, has_supp),  by = "col_name") %>%
+  mutate(
+    label_plot = if_else(is.na(label_foodsup) | label_foodsup == "", col_name, label_foodsup),
+    NIG1s = NIG1 * arrow_mult,
+    NIG2s = NIG2 * arrow_mult) %>%
+  arrange(desc(cos2_dim12))
+
+nutrient_label_layer <- function(data, nx, ny, hj) {
+  geom_text_repel(data = data,
+    aes(NIG1s, NIG2s, label = label_plot, color = cos2_dim12),
+    size = label_size, family = "sans", hjust = hj,
+    nudge_x = nx, nudge_y = ny,
+    max.overlaps = Inf, box.padding = 0.30, point.padding = 0.20,
+    force = 1.5, force_pull = 0.05, segment.size = 0.15,
+    seed = 123, inherit.aes = FALSE)
+}
+## end ------
+
+# 2 Biplot
+
+p_biplot_foodsup_dens <- ggplot() +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_point(
+    data = scores_foodsup_dens,
+    aes(NIG1_foodsup_dens, NIG2_foodsup_dens, fill = Diet),
+    size = 3, alpha = 0.7, shape = 21, color = "white", stroke = 0.4
+  ) +
+  scale_fill_manual(
+    values = grpcol_diet, breaks = diet_levels,
+    labels = diet_labels, name = "Dietary group"
+  ) +
   ggnewscale::new_scale_color() +
-  # arrows
-  geom_segment(data = nutr_coord_cos2_total,
-    aes(x = 0,y = 0,xend = PC1s,yend = PC2s,color = cos2_dim12),
-    linewidth = 0.7,
-    arrow = arrow(length = unit(0.2, "cm")),
+  geom_segment(
+    data = nutr_coord_foodsup_dens_plot,
+    aes(x = 0, y = 0, xend = NIG1s, yend = NIG2s, color = cos2_dim12),
+    linewidth = 0.7, arrow = arrow(length = unit(0.2, "cm")),
     inherit.aes = FALSE
   ) +
-  # upper labels
-  geom_text_repel(
-    data = subset(nutr_coord_cos2_total, PC2s >= 0),
-    aes(PC1s,  PC2s, label = label, color = cos2_dim12),
-    size = label_size,
-    family = "sans",
-    max.overlaps = Inf,
-    box.padding = 0.35,
-    point.padding = 0.25,
-    force = 2,
-    force_pull = 0.05,
-    nudge_x = 1.4,
-    nudge_y = 1.2,
-    segment.size = 0.15,
-    inherit.aes = FALSE
+  nutrient_label_layer(
+    filter(nutr_coord_foodsup_dens_plot, NIG1s >= 0, NIG2s >= 0),
+    nx = 0.8, ny = 0.6, hj = 0
   ) +
-  
-  # lower labels
-  geom_text_repel(
-    data = subset(nutr_coord_cos2_total, PC2s < 0),
-    aes(PC1s, PC2s, label = label, color = cos2_dim12 ),
-    size = label_size,
-    family = "sans",
-    max.overlaps = Inf,
-    box.padding = 0.35,
-    point.padding = 0.25,
-    force = 2,
-    force_pull = 0.05,
-    nudge_x = 1.4,
-    nudge_y = -1.2,
-    segment.size = 0.15,
-    inherit.aes = FALSE
+  nutrient_label_layer(
+    filter(nutr_coord_foodsup_dens_plot, NIG1s < 0, NIG2s >= 0),
+    nx = -0.8, ny = 0.6, hj = 1
+  ) +
+  nutrient_label_layer(
+    filter(nutr_coord_foodsup_dens_plot, NIG1s >= 0, NIG2s < 0),
+    nx = 0.8, ny = -0.6, hj = 0
+  ) +
+  nutrient_label_layer(
+    filter(nutr_coord_foodsup_dens_plot, NIG1s < 0, NIG2s < 0),
+    nx = -0.8, ny = -0.6, hj = 1
   ) +
   scale_color_gradientn(
-    colors = c( "#008DFF",  "#F4B400",  "#FF0054"),
-    # name = expression(cos^2 ~ "(PC1 + PC2)")
+    colors = c("#008DFF", "#F4B400", "#FF0054"),
     name = expression("Cumulative " * cos^2)
-    ) +
-  scale_x_continuous( breaks = c(-8, -6, -4, -2, 0, 2, 4, 6, 8) ) +
-  scale_y_continuous( breaks = c(-4, -2, 0, 2, 4) ) +
-  labs( 
-    x = paste0("Total-intake NIG1 (PC1, ", var_exp_total[1], "%)"),
-    y = paste0("Total-intake NIG2 (PC2, ", var_exp_total[2], "%)"),
-    title = "") +
+  ) +
+  # scale_x_continuous(breaks = nig_breaks) +
+  # scale_y_continuous(breaks = nig_breaks) +
+  scale_x_continuous(breaks = scales::breaks_width(2),expand = expansion(mult = c(0.03, 0.03))) +
+  scale_y_continuous(breaks = scales::breaks_width(2),expand = expansion(mult = c(0.03, 0.06))) +
+  # coord_cartesian(xlim = nig_limits, ylim = nig_limits, clip = "off") +
+  labs(x = paste0("Supplement-inclusive NIG1 (PC1, ", var_exp_foodsup_dens[1], "%)"),
+    y = paste0("Supplement-inclusive NIG2 (PC2, ", var_exp_foodsup_dens[2], "%)")) +
   theme_test(base_size = 14, base_family = "sans") +
-  theme(legend.position = "right",
-    panel.grid = element_line(color = "grey85")  )
+  theme(
+    legend.position = "right",
+    panel.grid = element_line(color = "grey85")
+  )
 
-p_biplot_coord_cos2_total
-
-# without id
-ggsave(file.path(fig_dir, "p_biplot_coord_cos2_total_mult4.png"),  p_biplot_coord_cos2_total,
-  width = 8,  height = 6,  dpi = 300)
-ggsave(file.path(fig_dir, "p_biplot_coord_cos2_total_mult4.svg"),  p_biplot_coord_cos2_total,
-  width = 8,  height = 6)
-
-# with id
-ggsave(file.path(fig_dir, "p_biplot_coord_cos2_total_mult4_id.png"),  p_biplot_coord_cos2_total,
-       width = 10,  height = 8,  dpi = 300)
-# ggsave(file.path(fig_dir, "p_biplot_coord_cos2_total_mult4_id.svg"),  p_biplot_coord_cos2_total,
-#         width = 8,  height = 6)
+p_biplot_foodsup_dens
 
 
+# 3 Tukey annotation for NIG2
 
-### boxplot-------------
-
-
-# pc2
-metadata_reps_pca_total <- metadata_nutr_total %>%
-  # rownames_to_column("sample_id") %>%
-  left_join(scores_total %>% select(sample_id, PC1, PC2),by = "sample_id") %>%
-  rename( Nutr_PC1_total = PC1,  Nutr_PC2_total = PC2) %>%
-  column_to_rownames("sample_id") %>% 
-  select(Nutr_PC1_total, Nutr_PC2_total, everything())
-
-saveRDS(metadata_reps_pca_total, file.path(data_tmp_dir, "metadata_reps_pca_total.rds"))
-metadata_reps_pca_total <- readRDS(file.path(data_tmp_dir, "metadata_reps_pca_total.rds"))
-
-aov_res_total <- aov( Nutr_PC2_total ~ Diet,  data = metadata_reps_pca_total)
-
-shapiro.test(residuals(aov_res_total))
-
-qqnorm(residuals(aov_res_total))
-qqline(residuals(aov_res_total))
-
-
-library(car)
-
-leveneTest(Nutr_PC2_total ~ Diet,data = metadata_reps_pca_total)
-
-summary(aov_res_total)
-#              Df Sum Sq Mean Sq F value   Pr(>F)    
-# Diet          2  88.63   44.32    27.9 2.26e-10 ***
-# Residuals   101 160.45    1.59                     
-# ---
-# Signif. codes:  0 ‘***’ 0.001 ‘**’ 0.01 ‘*’ 0.05 ‘.’ 0.1 ‘ ’ 1
-
-
-TukeyHSD(aov_res_total)
-
-tuk_df_total <- TukeyHSD(aov_res_total)$Diet %>%
+tuk_df_NIG2_foodsup_dens <- tukey_NIG2_foodsup_dens$Diet %>%
   as.data.frame() %>%
   rownames_to_column("comparison") %>%
   mutate(
     group1 = str_split_fixed(comparison, "-", 2)[, 1],
     group2 = str_split_fixed(comparison, "-", 2)[, 2],
-    p_adj = `p adj`
-  ) %>%
-  select(group1, group2, p_adj) %>%
-  mutate(
-    y.position = 3.6 + rev(seq(0.2, by = 0.8, length.out = n()))
-  )
-
-tuk_df_total$p.signif <- cut(
-  tuk_df_total$p_adj,
-  breaks = c(-Inf, 0.001, 0.01, 0.1, Inf),
-  labels = c("***", "**", "*", "ns")
-)
-
-p_biplot_pc2_total <- ggplot(
-  metadata_reps_pca_total,
-  aes(x = Diet,  y = Nutr_PC2_total,color = Diet)
-) +
-  geom_boxplot(
-    width = 0.75,
-    fill = NA,
-    size = 0.6,
-    outlier.shape = 21,
-    outlier.size = 2.2,
-    outlier.stroke = 0.6,
-    outlier.alpha = 0.6
-  ) +
-  scale_color_manual(values = grpcol_diet) +
-  scale_x_discrete(expand = expansion(mult = c(0.8, 0.8)) ) +
-  scale_y_continuous( breaks = c(-4, -2, 0, 2, 4),
-    expand = expansion(mult = c(0.02, 0.05))) +
-  labs( x = NULL,  y = "Nutrient PC2 total"  ) +
-  theme_classic(base_family = "sans",  base_size = 14 ) +
-  theme(axis.line = element_line(size = 0.6),
-    axis.ticks = element_line(size = 0.5),
-    axis.text.x = element_blank(),
-    axis.ticks.x = element_blank(),
-    legend.position = "none",
-    plot.margin = margin(5, 5, 5, 5)  )
-
-p_biplot_pc2_total_sig <- p_biplot_pc2_total +
-  ggpubr::stat_pvalue_manual(
-    tuk_df_total,
-    label = "p.signif",
-    tip.length = 0.008,
-    size = 4.5,
-    family = "sans")
-
-p_biplot_pc2_total_sig
-
-ggsave(file.path(fig_dir, "p_biplot_pc2_total_sig.png"),p_biplot_pc2_total_sig,
-       width = 2,  height = 8,  dpi = 300)
-
-ggsave(file.path(fig_dir, "p_biplot_pc2_total_sig.svg"),  p_biplot_pc2_total_sig,  
-       width = 2, height = 8)
-
-
-
-## PC1
-aov_res_total_pc1 <- aov( Nutr_PC1_total ~ Diet,data = metadata_reps_pca_total)
-
-shapiro.test(residuals(aov_res_total_pc1))
-
-qqnorm(residuals(aov_res_total_pc1))
-qqline(residuals(aov_res_total_pc1))
-
-leveneTest( Nutr_PC1_total ~ Diet,data = metadata_reps_pca_total)
-
-summary(aov_res_total_pc1)
-
-kruskal.test(Nutr_PC1_total ~ Diet, data = metadata_reps_pca_total)
-
-# p-value = 0.538
-
-p_biplot_pc1_total <- ggplot(metadata_reps_pca_total,
-  aes(x = Diet,   y = Nutr_PC1_total,    color = Diet )) +
-  geom_boxplot(
-    width = 0.75,
-    fill = NA,
-    size = 0.6,
-    outlier.shape = 21,
-    outlier.size = 2.2,
-    outlier.stroke = 0.6,
-    outlier.alpha = 0.6
-  ) +
-  scale_color_manual(values = grpcol_diet) +
-  scale_x_discrete(expand = expansion(mult = c(0.8, 0.8))) +
-  scale_y_continuous(breaks = c(-4, -2, 0, 2, 4, 6, 8),
-    expand = expansion(mult = c(0.02, 0.05))) +
-  labs( x = NULL,  y = "Nutrient PC1 total" ) +
-  theme_test( base_family = "sans",  base_size = 14 ) +
-  theme(axis.line = element_line(size = 0.6),
-    axis.ticks = element_line(size = 0.5),
-    axis.text.x = element_blank(),
-    axis.ticks.x = element_blank(),
-    legend.position = "none",
-    plot.margin = margin(5, 5, 5, 5)  )
-
-p_biplot_pc1_total
-
-ggsave(file.path(fig_dir, "p_biplot_pc1_total.png"),p_biplot_pc1_total,
-       width = 2,  height = 8,  dpi = 300)
-ggsave(file.path(fig_dir, "p_biplot_pc1_total.svg"),p_biplot_pc1_total,  
-       width = 2,  height = 8)
-
-
-# 3. --- compare to food only--------------
-
-## cor of PC2 --------
-metadata_reps_pca <- readRDS("data/tmp/metadata_reps_pca.rds")
-metadata_reps_pca_total <- readRDS(file.path(data_tmp_dir, "metadata_reps_pca_total.rds"))
-
-pc_compare <- metadata_reps_pca %>%
-  rownames_to_column("sample_id") %>%
-  select(sample_id, Diet, Nutr_PC1, Nutr_PC2) %>%
-  rename(Nutr_PC1_food = Nutr_PC1, Nutr_PC2_food = Nutr_PC2) %>%
-  left_join(
-    metadata_reps_pca_total %>%
-      rownames_to_column("sample_id") %>%
-      select(sample_id, Nutr_PC1_total, Nutr_PC2_total),
-    by = "sample_id"
-  )
-
-
-
-
-library(tidyverse)
-
-p_pc_compare_linear <- ggplot(
-  pc_compare,
-  aes(Nutr_PC2_food, Nutr_PC2_total, color = Diet)
-) +
-  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
-  geom_smooth(method = "lm", se = FALSE, color = "black", linewidth = 0.8) +
-  geom_point(size = 3, alpha = 0.8) +
-  scale_color_manual(values = grpcol_diet) +
-  theme_classic(base_size = 14)
-
-p_pc_compare_linear
-
-ggplot(pc_compare, aes(Nutr_PC2_food)) +
-  geom_histogram(bins = 20) +
-  theme_classic()
-
-ggplot(pc_compare, aes(Nutr_PC2_total)) +
-  geom_histogram(bins = 20) +
-  theme_classic()
-
-shapiro.test(pc_compare$Nutr_PC2_food)
-
-shapiro.test(pc_compare$Nutr_PC2_total)
-
-qqnorm(pc_compare$Nutr_PC2_food)
-qqline(pc_compare$Nutr_PC2_food)
-
-qqnorm(pc_compare$Nutr_PC2_total)
-qqline(pc_compare$Nutr_PC2_total)
-
-ggplot( pc_compare,aes(Nutr_PC2_food, Nutr_PC2_total)) +
-  geom_point() +
-  geom_smooth(method = "lm", se = FALSE, color = "red") +
-  geom_smooth(method = "loess", se = FALSE, color = "blue") +
-  theme_classic()
-
-pc_compare %>% 
-  mutate( abs_diff = abs(Nutr_PC2_total - Nutr_PC2_food)) %>%
-  arrange(desc(abs_diff)) %>%
-  head(10)
-
-fit_pc <- lm( Nutr_PC2_total ~ Nutr_PC2_food,  data = pc_compare)
-
-plot(fitted(fit_pc),residuals(fit_pc))
-
-abline(h = 0, lty = 2)
-
-cor.test(pc_compare$Nutr_PC2_food,pc_compare$Nutr_PC2_total,  method = "pearson")
-
-
-cor_res_PC2 <- cor.test(pc_compare$Nutr_PC2_food, pc_compare$Nutr_PC2_total,  method = "pearson")
-
-r_val <- unname(cor_res_PC2$estimate)
-p_val <- cor_res_PC2$p.value
-p_val
-# 2.953538e-29
-
-
-cor_label_PC2 <- paste0(
-  "Pearson r = ", round(r_val, 2), "\n",
-  "p = ", format(p_val, scientific = TRUE, digits = 3)
-)
-cor_label_PC2
-
-pc2_compare <- pc_compare %>%
-  mutate(abs_diff = abs(Nutr_PC2_total - Nutr_PC2_food) )
-
-label_df_PC2 <- pc2_compare %>%
-  slice_max(abs_diff, n = 10)
-
-
-library(ggrepel)
-
-p_pc2_compare <- ggplot( pc2_compare, aes(Nutr_PC2_food,  Nutr_PC2_total,  color = Diet)) +
-  geom_abline(slope = 1, intercept = 0, linetype = "dashed",  color = "grey50", linewidth = 0.6) +
-  geom_smooth(method = "lm",se = FALSE,  color = "black",  linewidth = 0.8) +
-  # geom_point(size = 3, alpha = 0.8) +
-  geom_point(aes(fill = Diet), shape = 21, color = "white",  stroke = 0.25, size = 3, alpha = 0.7) +
-  # geom_text_repel(data = label_df_PC2, aes(label = sample_id, color = Diet),
-  #                 size = 3,  family = "sans", # color = "grey20",
-  #                 box.padding = 0.3,
-  #                 point.padding = 0.2,
-  #                 segment.size = 0.2,
-  #                 max.overlaps = Inf,
-  #                 show.legend = FALSE) +
-  annotate("text",
-           x = min(pc_compare$Nutr_PC2_food, na.rm = TRUE),
-           y = max(pc_compare$Nutr_PC2_total, na.rm = TRUE),
-           label = cor_label_PC2,
-           hjust = 0,  vjust = 0.5, size = 4, family = "sans") +
-  # scale_color_manual(values = grpcol_diet) +
-  # scale_fill_manual(values = grpcol_diet) +
-  scale_fill_manual(
-    values = grpcol_diet,
-    breaks = c("omnivore", "vegetarian", "vegan"),
-    labels = c("Omnivore", "Vegetarian", "Vegan"),
-    name = "Dietary group"
-  ) +
-  scale_color_manual(values = grpcol_diet) +
-  scale_x_continuous(limits = c(-6.2, 5),  breaks = seq(-6, 6, by = 2)) +
-  scale_y_continuous(limits = c(-5, 5),  breaks = seq(-6, 6, by = 2)) +
-  coord_equal() +
-  labs(x = "Food-derived NIG2",
-    y = "Total-intake NIG2" ) +
-  theme_classic(base_size = 14,  base_family = "sans") +
-  theme(legend.position = "none")
-
-p_pc2_compare
-
-ggsave(file.path(fig_dir, "p_pc2_compare.png"), p_pc2_compare, width = 4, height = 4, dpi = 300)
-ggsave(file.path(fig_dir, "p_pc2_compare.svg"), p_pc2_compare, width = 4, height = 4)
-
-
-pc2_compare %>%
-  slice_max(abs_diff, n = 10) %>%
-  select(sample_id, Diet, abs_diff)
-
-ads_diff_check <- nutrient_daily_wide %>%
-  left_join(metadata %>% rownames_to_column("sample_id") %>% select(sample_id, Diet, Female, BMI, Age_year), by = "sample_id") %>% 
-  filter(sample_id %in% label_df_PC2$sample_id) %>%
-  select(sample_id, Diet, ends_with("_supp_daily"))
-
-ads_diff_check
-
-
-## PC1
-cor_res_PC1 <- cor.test(pc_compare$Nutr_PC1_food, pc_compare$Nutr_PC1_total,  method = "spearman")
-cor_res_PC1
-
-
-## matrix (protest) --------------
-fmt_p <- function(p) {
-  if (p < 1e-3) {
-    formatC(p, format = "e", digits = 2)
-  } else {
-    formatC(p, format = "f", digits = 3)
-  }
-}
-# end --------
-
-library(vegan)
-
-scores_food <- metadata_reps_pca %>%
-  rownames_to_column("sample_id") %>%
-  arrange(sample_id) %>%
-  select(sample_id, Nutr_PC1, Nutr_PC2) %>% 
-  column_to_rownames("sample_id")
-
-scores_total <- metadata_reps_pca_total %>%
-  rownames_to_column("sample_id") %>%
-  arrange(sample_id) %>%
-  select(sample_id, Nutr_PC1_total, Nutr_PC2_total) %>% 
-  column_to_rownames("sample_id")
-
-proc <- protest(
-  X = as.matrix(scores_food),
-  Y = as.matrix(scores_total),
-  permutations = 9999
-)
-
-proc
-# Correlation in a symmetric Procrustes rotation: 0.9139 
-# Significance:  1e-04 
-
-
-pc_food <- metadata_reps_pca %>%
-  rownames_to_column("sample_id") %>%
-  select(sample_id, Diet, Nutr_PC1, Nutr_PC2) %>%
-  rename(PC1_food = Nutr_PC1,  PC2_food = Nutr_PC2)
-
-pc_total <- metadata_reps_pca_total %>%
-  rownames_to_column("sample_id") %>%
-  select(sample_id, Nutr_PC1_total, Nutr_PC2_total) %>%
-  rename(PC1_total = Nutr_PC1_total,PC2_total = Nutr_PC2_total)
-
-pc_pair <- pc_food %>%
-  left_join(pc_total, by = "sample_id") %>%
-  mutate(shift_dist = sqrt((PC1_total - PC1_food)^2 + (PC2_total - PC2_food)^2)  )
-
-# label most shifted samples
-# label_df <- pc_pair %>%
-#   slice_max(shift_dist, n = 10)
-
-
-proc_label <- paste0(
-  "Procrustes r = ", round(proc$t0, 2),
-  "\n p = ", fmt_p(proc$signif)
-)
-
-# paired movement plot
-library(ggrepel)
-
-p_pca_shift <- ggplot() +
-  geom_segment(data = pc_pair, aes(x = PC1_food, y = PC2_food,
-      xend = PC1_total, yend = PC2_total,   color = Diet),
-    linewidth = 0.3,  alpha = 0.8,  arrow = arrow(length = unit(0.12, "cm"))) +
-  geom_point(data = pc_pair,
-    aes(PC1_food, PC2_food, color = Diet),
-    shape = 1,
-    stroke = 1,
-    size = 3,
-    alpha = 0.9
-  ) +
-  geom_point(
-    data = pc_pair,
-    aes(PC1_total, PC2_total, fill = Diet),
-    shape = 21,
-    color = "white",
-    stroke = 0.4,
-    size = 3.2,
-    alpha = 0.7
-  ) +
-  geom_hline(yintercept = 0, linetype = "dashed", color = "grey70") +
-  geom_vline(xintercept = 0, linetype = "dashed", color = "grey70") +
-  scale_color_manual(
-    values = grpcol_diet,
-    breaks = c("omnivore", "vegetarian", "vegan"),
-    labels = c("Omnivore", "Vegetarian", "Vegan"),
-    name = "Dietary group"
-  ) +
-  scale_fill_manual(
-    values = grpcol_diet,
-    breaks = c("omnivore", "vegetarian", "vegan"),
-    labels = c("Omnivore", "Vegetarian", "Vegan"),
-    name = "Dietary group"
-  ) +
-  scale_x_continuous(breaks = scales::breaks_width(2)) +
-  scale_y_continuous(breaks = scales::breaks_width(2)) +
-  labs(
-    x = "NIG1",
-    y = "NIG2",
-    title = NULL
-  ) +
-  annotate(
-    "text",
-    x = -Inf,
-    y = Inf,
-    label = proc_label,
-    hjust = -0.1,
-    vjust = 1.2,
-    size = 4,
-    family = "sans"
-  ) +
-  coord_equal(clip = "off") +
-  theme_test(base_size = 14, base_family = "sans") +
-  theme(legend.position = "none",
-    plot.margin = margin(t = 15, r = 5, b = 5, l = 5),
-    panel.grid = element_line(color = "grey85"))
-
-p_pca_shift
-
-ggsave(file.path(fig_dir, "p_pca_shift.png"), p_pca_shift,
-       width = 5,  height = 5,  dpi = 300)
-ggsave(file.path(fig_dir, "p_pca_shift.svg"), p_pca_shift,  
-       width = 5,  height = 5)
-
-
-## loading ----------------
-
-## RETRIEVE from only food
-library(factoextra)
-
-nutr_reps_pca <- prcomp(Nutrient_reps, scale. = TRUE)
-summary(nutr_reps_pca)
-
-nutr_reps_pca_loading <- round(nutr_reps_pca$rotation[, 1:2], 2) %>% 
-  as.data.frame() %>%
-  rownames_to_column("col_name") %>% 
-  left_join(nutrient_annotation%>% dplyr::select(-type),by = "col_name") %>% 
-  rename(nutrient="col_name", PC1_loading = "PC1", PC2_loading ="PC2") 
-
-nutr_reps_pca_loading  
-
-
-## compare
-
-loading_compare_df <- nutr_reps_pca_loading %>%
-  select(nutrient,
-         PC1_loading_food = PC1_loading,
-         PC2_loading_food = PC2_loading) %>%
-  full_join(
-    nutr_reps_pca_loading_total %>%
-      mutate(nutrient = str_remove(nutrient, "_daily$")) %>%
-      select(nutrient,
-             PC1_loading_total = PC1_loading,
-             PC2_loading_total = PC2_loading),
-    by = "nutrient"
-  ) %>%
-  mutate(
-    delta_PC1 = PC1_loading_total - PC1_loading_food,
-    delta_PC2 = PC2_loading_total - PC2_loading_food
-  )%>%
-  arrange(desc(abs(delta_PC2)))
-
-write_csv(loading_compare_df, file.path(table_dir,"loading_compare_df.csv"))
-
-head(loading_compare_df)
-# dr1tvitb12, dr1tvitd, dr1tvitc, dr1tiodine  
-
-
-
-
-
-# 4.   PC1, PC2 distribution ------------------
-p_PC1_dist_total <- ggplot(metadata_reps_pca_total, aes(x = Nutr_PC1_total)) +
-  geom_histogram(bins = 30, fill = "grey70",color = "black",alpha = 0.6 ) +
-  geom_density(aes(y = after_stat(count)),color = "#377eb8",linewidth = 1 ) +
-  geom_vline(xintercept = quantile(metadata_reps_pca_total$Nutr_PC1_total,probs = c(0.25, 0.5, 0.75),na.rm = TRUE),
-             linetype = "dashed",color = "red") +
-  labs(title = "Distribution of Nutrient Intake Gradient 1 (NIG1)",x = "NIG1", y = "Count" ) +
-  theme_classic(base_size = 12, base_family = "sans")
-
-p_PC1_dist_total
-
-p_PC2_dist_total <- ggplot(metadata_reps_pca_total, aes(x = Nutr_PC2_total)) +
-  geom_histogram(bins = 30, fill = "grey70",color = "black",alpha = 0.6 ) +
-  geom_density(aes(y = after_stat(count)),color = "#377eb8",linewidth = 1 ) +
-  geom_vline(xintercept = quantile(metadata_reps_pca_total$Nutr_PC2_total,probs = c(0.25, 0.5, 0.75),na.rm = TRUE),
-             linetype = "dashed",color = "red") +
-  labs(title = "Distribution of Nutrient Intake Gradient 2 (NIG2)",x = "NIG2", y = "Count" ) +
-  theme_classic(base_size = 12, base_family = "sans")
-
-p_PC2_dist_total
-
-
-## PC1/2 in 3 Diet 
-df <- metadata_reps_pca_total
-
-PC2_median <- median(df$Nutr_PC2_total, na.rm = TRUE)
-
-df <- df %>%
-  mutate( Nutr_PC2_grp_med = case_when(
-    is.na(Nutr_PC2_total) ~ NA_character_,
-    Nutr_PC2_total <= PC2_median  ~ "Low",
-    Nutr_PC2_total >  PC2_median  ~ "High")
-  )%>%
-  mutate(
-    Nutr_PC2_grp_med =  dplyr::recode(Nutr_PC2_grp_med,
-                                      "Low"  = "plant_leaning",
-                                      "High" = "animal_leaning"),
-    Nutr_PC2_grp_med = factor(
-      Nutr_PC2_grp_med,
-      levels = c("plant_leaning", "animal_leaning")
+    p_adj = `p adj`,
+    p.signif = case_when(
+      p_adj < 0.001 ~ "***",
+      p_adj < 0.01 ~ "**",
+      p_adj < 0.05 ~ "*",
+      TRUE ~ "ns"
     )
   )
 
-tab_diet_lean <- table(df$Nutr_PC2_grp_med, df$Diet)
-print(tab_diet_lean)
-#                 omnivore vegetarian vegan
-# plant_leaning         4         21    27
-# animal_leaning       31         14     7
+nig2_range_foodsup <- range(scores_foodsup_dens$NIG2_foodsup_dens, na.rm = TRUE)
+nig2_step_foodsup <- diff(nig2_range_foodsup) * 0.10
+nig2_base_foodsup <- max(nig2_range_foodsup) + nig2_step_foodsup * 0.4
 
-#                  omnivore vegetarian vegan
-# plant_leaning         6         15    31
-# animal_leaning       29         20     3
+tuk_df_NIG2_foodsup_dens <- tuk_df_NIG2_foodsup_dens %>%
+  mutate(y.position = case_when(
+    comparison == "vegetarian-omnivore" ~ nig2_base_foodsup,
+    comparison == "vegan-vegetarian" ~ nig2_base_foodsup + nig2_step_foodsup,
+    comparison == "vegan-omnivore" ~ nig2_base_foodsup + 2 * nig2_step_foodsup
+  ))
 
-fisher_res <- fisher.test(tab_diet_lean)
-print(fisher_res)
+make_nig_boxplot <- function(data, yvar, ylab) {
+  ggplot(data, aes(x = Diet, y = .data[[yvar]], color = Diet)) +
+    geom_boxplot(
+      width = 0.75, fill = NA, linewidth = 0.6,
+      outlier.shape = 21, outlier.size = 2.2,
+      outlier.stroke = 0.6, outlier.alpha = 0.6
+    ) +
+    scale_color_manual(values = grpcol_diet) +
+    scale_x_discrete(expand = expansion(mult = c(0.8, 0.8))) +
+    scale_y_continuous(breaks = scales::breaks_width(2),expand = expansion(mult = c(0.03, 0.06))) +
+    labs(x = NULL, y = ylab) +
+    theme_classic(base_family = "sans", base_size = 14) +
+    theme(
+      axis.line = element_line(linewidth = 0.6),
+      axis.ticks = element_line(linewidth = 0.5),
+      axis.text.x = element_blank(),
+      axis.ticks.x = element_blank(),
+      legend.position = "none",
+      plot.margin = margin(5, 5, 5, 5)
+    )
+}
+## end----
 
-wil_res <- wilcox.test(Nutr_PC2_total ~ Nutr_PC2_grp_med, data = df)
+# 4 NIG1 boxplot
+p_biplot_NIG1_foodsup_dens <- make_nig_boxplot(
+  scores_foodsup_dens,
+  "NIG1_foodsup_dens",
+  "Supplement-inclusive NIG1"
+)
 
-sig_label <- cut(
-  wil_res$p.value,
-  breaks = c(-Inf, 0.001, 0.01, 0.05, Inf),
-  labels = c("***", "**", "*", "ns")
-) %>% as.character()
+p_biplot_NIG1_foodsup_dens
 
-ymax <- max(df$Nutr_PC2_total, na.rm = TRUE)
-y_pos <- ymax + 0.3 * abs(ymax)
 
-p_NIG2_total_med_box <- ggplot(df,  aes(x = Nutr_PC2_grp_med, y = Nutr_PC2_total)) +
-  geom_boxplot(aes(color = Nutr_PC2_grp_med), outlier.shape = NA, fill = NA, linewidth = 1.2,width = 0.6 ) +
-  geom_quasirandom(aes(fill = Diet),shape = 21, color = "white", 
-                   stroke = 0.25, dodge.width = 0.7, width = 0.12, size = 2.8, alpha = 0.7) +
-  scale_color_manual(name = "Nutrient leaning group", values = grpcol_lean) +
-  scale_fill_manual(name = "Dietary group", values = grpcol_diet) +
-  scale_y_continuous(breaks = c(-4, -2, 0, 2, 4),
-                     expand = expansion(mult = c(0.02, 0.05))) +
-  labs(title = "",
-       x = "", y = "NIG2(food+supp)") +
-  theme_classic(base_size = 14) +
-  theme(
-    legend.position = "right",
-    plot.title = element_text(hjust = 0.5),
-    axis.text.x  = element_blank(),
-    axis.ticks.x = element_blank()
-  ) +
-  geom_signif(
-    comparisons = list(c("plant_leaning", "animal_leaning")),
-    annotations = sig_label,
-    y_position = y_pos,
-    tip_length = 0.01,
-    textsize = 4,
-    color = "black"
+# 5 NIG2 boxplot
+p_biplot_NIG2_foodsup_dens <- make_nig_boxplot(
+  scores_foodsup_dens,
+  "NIG2_foodsup_dens",
+  "Supplement-inclusive NIG2"
+)
+
+p_biplot_NIG2_foodsup_dens_sig <- p_biplot_NIG2_foodsup_dens +
+  ggpubr::stat_pvalue_manual(
+    tuk_df_NIG2_foodsup_dens,
+    label = "p.signif",
+    tip.length = 0.008,
+    size = 4.5,
+    family = "sans"
   )
-p_NIG2_total_med_box
 
-ggsave(file.path(fig_dir, "p_NIG2_total_med_box.png"), p_NIG2_total_med_box, width = 5, height = 7,  dpi = 300)
-ggsave(file.path(fig_dir, "p_NIG2_total_med_box.svg"), p_NIG2_total_med_box, width = 5, height = 7)
+p_biplot_NIG2_foodsup_dens_sig
+
+
+# 6 Save Fig. S5a components
+
+ggsave(file.path(fig_dir, "s5a_biplot_foodsup_dens.png"), p_biplot_foodsup_dens, width = 8, height = 6, dpi = 300)
+ggsave(file.path(fig_dir, "s5a_biplot_foodsup_dens.svg"), p_biplot_foodsup_dens, width = 8, height = 6)
+
+ggsave(file.path(fig_dir, "s5a_NIG1_foodsup_dens.png"), p_biplot_NIG1_foodsup_dens, width = 2, height = 8, dpi = 300)
+ggsave(file.path(fig_dir, "s5a_NIG1_foodsup_dens.svg"), p_biplot_NIG1_foodsup_dens, width = 2, height = 8)
+
+ggsave(file.path(fig_dir, "s5a_NIG2_foodsup_dens_sig.png"), p_biplot_NIG2_foodsup_dens_sig, width = 2, height = 8, dpi = 300)
+ggsave(file.path(fig_dir, "s5a_NIG2_foodsup_dens_sig.svg"), p_biplot_NIG2_foodsup_dens_sig, width = 2, height = 8)
+
+
+# Fig. S5b: Procrustes-aligned PCA configurations
+## --> Fig. S5b ------------
+
+library(tidyverse)
+library(vegan)
+library(ggplot2)
+library(grid)
+
+diet_levels <- c("omnivore", "vegetarian", "vegan")
+diet_labels <- c("Omnivore", "Vegetarian", "Vegan")
+
+# 1 Prepare paired PCA scores
+proc_data_foodsup_dens <- scores_food_dens %>%
+  select(sample_id, Diet, NIG1_food_dens, NIG2_food_dens) %>%
+  inner_join(
+    scores_foodsup_dens %>% select(sample_id, NIG1_foodsup_dens, NIG2_foodsup_dens),
+    by = "sample_id"
+  ) %>%
+  arrange(sample_id) %>%
+  mutate(Diet = factor(Diet, levels = diet_levels))
+
+stopifnot(
+  nrow(proc_data_foodsup_dens) == 104,
+  !anyDuplicated(proc_data_foodsup_dens$sample_id)
+)
+
+# 2 Build paired 2D PCA configurations
+X_food_dens <- proc_data_foodsup_dens %>%
+  select(NIG1_food_dens, NIG2_food_dens) %>%
+  as.matrix()
+
+Y_foodsup_dens <- proc_data_foodsup_dens %>%
+  select(NIG1_foodsup_dens, NIG2_foodsup_dens) %>%
+  as.matrix()
+
+rownames(X_food_dens) <- proc_data_foodsup_dens$sample_id
+rownames(Y_foodsup_dens) <- proc_data_foodsup_dens$sample_id
+
+stopifnot(identical(rownames(X_food_dens), rownames(Y_foodsup_dens)))
+
+# 3 Symmetric Procrustes correlation and permutation test
+set.seed(123)
+
+protest_foodsup_dens <- vegan::protest(
+  X = X_food_dens,
+  Y = Y_foodsup_dens,
+  permutations = 9999
+)
+
+protest_foodsup_dens
+# Procrustes correlation = 0.8336
+# permutation p = 1e-04
+
+# 4 Align supplement-inclusive PCA to the primary PCA reference space
+proc_plot_foodsup_dens <- vegan::procrustes(
+  X = X_food_dens,
+  Y = Y_foodsup_dens,
+  scale = TRUE,
+  symmetric = FALSE
+)
+# symmetric = FALSE:
+# X remains the primary NIG1-NIG2 reference configuration,
+# Y is transformed to best match X.
+
+# 5 Prepare aligned coordinates for plotting
+proc_pair_foodsup_dens <- tibble(
+  sample_id = proc_data_foodsup_dens$sample_id,
+  Diet = proc_data_foodsup_dens$Diet,
+  NIG1_food = proc_plot_foodsup_dens$X[, 1],
+  NIG2_food = proc_plot_foodsup_dens$X[, 2],
+  NIG1_foodsup_aligned = proc_plot_foodsup_dens$Yrot[, 1],
+  NIG2_foodsup_aligned = proc_plot_foodsup_dens$Yrot[, 2]
+) %>%
+  mutate(
+    shift_dist = sqrt(
+      (NIG1_foodsup_aligned - NIG1_food)^2 +
+        (NIG2_foodsup_aligned - NIG2_food)^2
+    )
+  )
+
+proc_pair_foodsup_dens %>%
+  arrange(desc(shift_dist)) %>%
+  select(sample_id, Diet, shift_dist) %>%
+  head(10)
+
+# 6 Prepare annotation
+proc_label_foodsup_dens <- paste0(
+  "Procrustes r = ", sprintf("%.2f", protest_foodsup_dens$t0),
+  "\nPermutation p = 1.0 \u00d7 10\u207b\u2074"
+)
+
+proc_label_foodsup_dens
+
+# Place label with a little space from border and data
+x_all <- c(proc_pair_foodsup_dens$NIG1_food,
+           proc_pair_foodsup_dens$NIG1_foodsup_aligned)
+
+y_all <- c(proc_pair_foodsup_dens$NIG2_food,
+           proc_pair_foodsup_dens$NIG2_foodsup_aligned)
+
+x_range <- range(x_all, na.rm = TRUE)
+y_range <- range(y_all, na.rm = TRUE)
+
+x_span <- diff(x_range)
+y_span <- diff(y_range)
+
+label_x <- x_range[1] + 0.04 * x_span
+label_y <- y_range[2] + 0.18 * y_span
+
+# 7 Plot
+p_procrustes_foodsup_dens <- ggplot() +
+  geom_segment(
+    data = proc_pair_foodsup_dens,
+    aes(
+      x = NIG1_food, y = NIG2_food,
+      xend = NIG1_foodsup_aligned,
+      yend = NIG2_foodsup_aligned,
+      color = Diet
+    ),
+    linewidth = 0.3, alpha = 0.75,
+    arrow = arrow(length = unit(0.12, "cm"), type = "open")
+  ) +
+  geom_point(
+    data = proc_pair_foodsup_dens,
+    aes(NIG1_food, NIG2_food, color = Diet),
+    shape = 1, stroke = 0.9, size = 3, alpha = 0.9
+  ) +
+  geom_point(
+    data = proc_pair_foodsup_dens,
+    aes(NIG1_foodsup_aligned, NIG2_foodsup_aligned, fill = Diet),
+    shape = 21, color = "white", stroke = 0.35, size = 3.1, alpha = 0.75
+  ) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey70", linewidth = 0.4) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey70", linewidth = 0.4) +
+  scale_color_manual(
+    values = grpcol_diet,
+    breaks = diet_levels,
+    labels = diet_labels,
+    name = "Dietary group"
+  ) +
+  scale_fill_manual(
+    values = grpcol_diet,
+    breaks = diet_levels,
+    labels = diet_labels,
+    name = "Dietary group"
+  ) +
+  scale_x_continuous(
+    breaks = scales::breaks_width(2),
+    expand = expansion(mult = c(0.03, 0.03))
+  ) +
+  scale_y_continuous(
+    breaks = scales::breaks_width(2),
+    expand = expansion(mult = c(0.03, 0.06))
+  ) +
+  annotate(
+    "text",
+    x = label_x, y = label_y,
+    label = proc_label_foodsup_dens,
+    hjust = 0, vjust = 1,
+    size = 4, family = "sans"
+  ) +
+  labs(x = "NIG1", y = "NIG2", title = NULL) +
+  coord_equal(clip = "off") +
+  theme_test(base_size = 14, base_family = "sans") +
+  theme(
+    legend.position = "none",
+    plot.margin = margin(t = 22, r = 10, b = 5, l = 5),
+    panel.grid = element_line(color = "grey85")
+  )
+
+p_procrustes_foodsup_dens
+
+# 8 Save Fig. S5b
+ggsave(file.path(fig_dir, "s5b_procrustes_foodsup_dens.png"), p_procrustes_foodsup_dens,width = 5, height = 5, dpi = 300)
+ggsave(file.path(fig_dir, "s5b_procrustes_foodsup_dens.svg"), p_procrustes_foodsup_dens,width = 5, height = 5)
+
+
+# 7. Fig. S5c: concordance of NIG2 scores
+## --> Fig. S5c ----------
+
+pc2_compare_foodsup_dens <- scores_compare_foodsup_dens %>%
+  mutate(Diet = factor(Diet, levels = diet_levels))
+
+# Pearson correlation: primary result
+cor_NIG2_foodsup_pearson <- cor.test(
+  pc2_compare_foodsup_dens$NIG2_food_dens,
+  pc2_compare_foodsup_dens$NIG2_foodsup_dens,
+  method = "pearson"
+)
+
+# Spearman correlation: robustness check
+cor_NIG2_foodsup_spearman <- cor.test(
+  pc2_compare_foodsup_dens$NIG2_food_dens,
+  pc2_compare_foodsup_dens$NIG2_foodsup_dens,
+  method = "spearman", exact = FALSE
+)
+
+cor_NIG2_foodsup_pearson
+cor_NIG2_foodsup_spearman
+
+r_foodsup_dens <- unname(cor_NIG2_foodsup_pearson$estimate)
+ci_foodsup_dens <- cor_NIG2_foodsup_pearson$conf.int
+
+cor_label_foodsup_dens <- paste0(
+  "Pearson r = ", sprintf("%.2f", r_foodsup_dens),
+  "\n95% CI: ", sprintf("%.2f", ci_foodsup_dens[1]),
+  "\u2013", sprintf("%.2f", ci_foodsup_dens[2]),
+  "\np < 2.2 \u00d7 10\u207b\u00b9\u2076"
+)
+
+cor_label_foodsup_dens
+# Pearson r = 0.91
+# 95% CI 0.87–0.94
+
+
+p_NIG2_compare_foodsup_dens <- ggplot(pc2_compare_foodsup_dens, aes(x = NIG2_food_dens, y = NIG2_foodsup_dens)) +
+  geom_smooth(method = "lm", se = FALSE, color = "black", linewidth = 0.8) +
+  geom_point(aes(fill = Diet),  shape = 21, color = "white", stroke = 0.25, size = 3, alpha = 0.7) +
+  scale_fill_manual(values = grpcol_diet,
+                    breaks = c("omnivore", "vegetarian", "vegan"),
+                    labels = c("Omnivore", "Vegetarian", "Vegan"),
+                    name = "Dietary group") +
+  annotate("text", x = -Inf, y = Inf,label = cor_label_foodsup_dens,
+           hjust = -0.08, vjust = 1.25,
+           size = 4, family = "sans") +
+  scale_x_continuous(breaks = scales::breaks_width(2),expand = expansion(mult = c(0.03, 0.03))) +
+  scale_y_continuous(breaks = scales::breaks_width(2),expand = expansion(mult = c(0.03, 0.06))) +
+  labs( x = "Food-derived NIG2",  y = "Supplement-inclusive NIG2") +
+  theme_classic(base_size = 14, base_family = "sans") +
+  theme(legend.position = "none", plot.margin = margin(t = 15, r = 5, b = 5, l = 5))
+
+p_NIG2_compare_foodsup_dens
+
+
+ggsave(file.path(fig_dir, "s5c_NIG2_compare_foodsup_dens.png"), p_NIG2_compare_foodsup_dens, width = 4, height = 4, dpi = 300)
+ggsave(file.path(fig_dir, "s5c_NIG2_compare_foodsup_dens.svg"), p_NIG2_compare_foodsup_dens, width = 4, height = 4)
+
+
+
+
+# NIG LIST -----------
+# PCA and NIG summary function
+build_nig <- function(x, metadata, nutrient_annotation = NULL, sfa_var = "dr1tsfa") {
+  
+  stopifnot(
+    !is.null(rownames(x)),
+    all(rownames(x) %in% rownames(metadata)),
+    sfa_var %in% colnames(x),
+    all(is.finite(as.matrix(x)))
+  )
+  
+  pca <- prcomp(x, center = TRUE, scale. = TRUE)
+  
+  # Fix PCA orientation
+  pc1_sign <- ifelse(mean(pca$rotation[, "PC1"]) >= 0, 1, -1)
+  pc2_sign <- ifelse(pca$rotation[sfa_var, "PC2"] >= 0, 1, -1)
+  
+  # Explained variance
+  var_pct <- pca$sdev^2 / sum(pca$sdev^2) * 100
+  
+  explained_variance <- tibble(
+    PC = paste0("PC", seq_along(var_pct)),
+    variance_pct = var_pct,
+    cumulative_pct = cumsum(var_pct)
+  )
+  
+  # Centering and scaling parameters used by prcomp()
+  scaling <- tibble(
+    variable = names(pca$center),
+    center = unname(pca$center),
+    scale = unname(pca$scale)
+  )
+  
+  # Oriented PCA loadings
+  loadings <- tibble(
+    variable = rownames(pca$rotation),
+    NIG1 = pca$rotation[, "PC1"] * pc1_sign,
+    NIG2 = pca$rotation[, "PC2"] * pc2_sign
+  )
+  
+  # Variable coordinates used for PCA biplots
+  coordinates <- tibble(
+    variable = rownames(pca$rotation),
+    NIG1 = pca$rotation[, "PC1"] * pca$sdev[1] * pc1_sign,
+    NIG2 = pca$rotation[, "PC2"] * pca$sdev[2] * pc2_sign
+  )
+  
+  coord_all <- sweep(pca$rotation, 2, pca$sdev, `*`)
+  coordinates$cos2_dim12 <- (
+    coord_all[, 1]^2 + coord_all[, 2]^2
+  ) / rowSums(coord_all^2)
+  
+  # Participant scores
+  meta_match <- metadata[match(rownames(x), rownames(metadata)), , drop = FALSE]
+  
+  scores <- tibble(
+    sample_id = rownames(x),
+    Diet = meta_match$Diet,
+    NIG1 = pca$x[, "PC1"] * pc1_sign,
+    NIG2 = pca$x[, "PC2"] * pc2_sign
+  )
+  
+  # Add nutrient labels where available
+  if (!is.null(nutrient_annotation)) {
+    anno <- nutrient_annotation %>%
+      select(variable = col_name, label) %>%
+      distinct()
+    
+    scaling <- scaling %>% left_join(anno, by = "variable")
+    loadings <- loadings %>% left_join(anno, by = "variable")
+    coordinates <- coordinates %>% left_join(anno, by = "variable")
+  }
+  
+  list(
+    pca = pca,
+    orientation = list(
+      NIG1_sign = pc1_sign,
+      NIG2_sign = pc2_sign,
+      NIG1_rule = "mean loading positive",
+      NIG2_rule = paste0(sfa_var, " loading positive")
+    ),
+    explained_variance = explained_variance,
+    scaling = scaling,
+    loadings = loadings,
+    coordinates = coordinates,
+    scores = scores
+  )
+}
+# end-------
+
+# Build all nutrient-gradient PCA versions
+NIG_data <- lapply(
+  nutrient_data,
+  build_nig,
+  metadata = metadata,
+  nutrient_annotation = nutrient_annotation)
+
+names(NIG_data)
+# "food_abs" "food_dens" "food_dens_tlog" "foodsup_dens"
+
+
+saveRDS(NIG_data,file.path(data_tmp_dir, "NIG_data.rds"))
+
+str(NIG_data$food_dens)
 
 
 
